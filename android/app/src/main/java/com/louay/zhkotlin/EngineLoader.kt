@@ -287,50 +287,72 @@ object EngineLoader {
         log("Scan: ${source.describe()} — ${source.fileCount} files, ${source.bigCount} .big: ${source.bigNames().joinToString(", ")}")
         val packets = mutableListOf<RenderPacket>()
 
+        // Parsed archives are memoized for the whole load: the same file
+        // (TexturesZH.big above all) is needed by several packets, and
+        // re-reading + re-parsing a second copy is pure memory pressure.
+        // Heavy one-shot archives are evicted as soon as their content has
+        // been extracted, so the scene build does not hold them all at once.
+        val arcCache = HashMap<String, BigArchive?>()
         fun arc(basename: String): BigArchive? {
-            val bytes = tree.read(basename) ?: return null
-            return try {
+            val key = basename.lowercase()
+            if (arcCache.containsKey(key)) return arcCache[key]
+            val bytes = tree.read(basename)
+            val parsed = if (bytes == null) null else try {
                 BigArchive.parse(bytes)
             } catch (e: Exception) {
                 log("$basename: parse failed (${e.message})")
                 null
             }
+            arcCache[key] = parsed
+            return parsed
+        }
+        fun evictArc(basename: String) {
+            arcCache.remove(basename.lowercase())
         }
 
         // ---- Radar Van (animated model) ----
+        // The Radar Van is a base-game unit: its model ships in W3D.big,
+        // NOT in W3DZH.big (verified against the retail indexes). Search
+        // the W3D archives in retail layering order (ZH over base).
         try {
-            val w3dZh = arc("W3DZH.big")
-            val texZh = arc("TexturesZH.big")
-            if (w3dZh != null && texZh != null) {
-                val entry = w3dZh.entries.firstOrNull {
+            var modelArc: BigArchive? = null
+            var modelArcName = ""
+            var entry: zhe.big.BigEntry? = null
+            for (candidate in listOf("W3DZH.big", "W3D.big", "W3DEnglishZH.big")) {
+                val a = arc(candidate) ?: continue
+                val e = a.entries.firstOrNull {
                     basename(it.name).equals("UVRadarVan.w3d", ignoreCase = true)
                 }
-                if (entry != null) {
-                    val bytes = w3dZh.extract(entry)
-                    val model = W3dGeometryExtractor.extract(entry.name, bytes)
-                    val anim = W3dAnimationExtractor.extract(entry.name, bytes).firstOrNull()
-                    val libraries = mutableListOf(TextureLibrary(texZh))
-                    arc("Textures.big")?.let { libraries += TextureLibrary(it) }
-                    val (min, max) = model.placedBounds()
-                    val center = Vec3((min.x + max.x) / 2, (min.y + max.y) / 2, (min.z + max.z) / 2)
-                    val dx = max.x - min.x; val dy = max.y - min.y; val dz = max.z - min.z
-                    val radius = max(1f, sqrt(dx * dx + dy * dy + dz * dz) / 2f)
-                    packets += RenderPacket(
-                        id = "radarvan",
-                        label = "GLA Radar Van (animated)",
-                        detail = "UVRadarVan.W3D — ${anim?.numFrames ?: 0} frames @ ${anim?.frameRate ?: 0}, ${model.meshes.size} meshes",
-                        staticTris = emptyList(),
-                        model = model, anim = anim,
-                        libraries = libraries,
-                        focusCenter = center, focusRadius = radius,
-                        suggestedDistance = radius * 2.6f
-                    )
-                    log("Radar Van packet ready")
-                } else {
-                    log("UVRadarVan.w3d not found inside W3DZH.big")
+                if (e != null) {
+                    modelArc = a; modelArcName = candidate; entry = e; break
                 }
+            }
+            val libraries = mutableListOf<TextureLibrary>()
+            arc("TexturesZH.big")?.let { libraries += TextureLibrary(it) }
+            arc("Textures.big")?.let { libraries += TextureLibrary(it) }
+            val foundArc = modelArc
+            val foundEntry = entry
+            if (foundArc != null && foundEntry != null && libraries.isNotEmpty()) {
+                val bytes = foundArc.extract(foundEntry)
+                val model = W3dGeometryExtractor.extract(foundEntry.name, bytes)
+                val anim = W3dAnimationExtractor.extract(foundEntry.name, bytes).firstOrNull()
+                val (min, max) = model.placedBounds()
+                val center = Vec3((min.x + max.x) / 2, (min.y + max.y) / 2, (min.z + max.z) / 2)
+                val dx = max.x - min.x; val dy = max.y - min.y; val dz = max.z - min.z
+                val radius = max(1f, sqrt(dx * dx + dy * dy + dz * dz) / 2f)
+                packets += RenderPacket(
+                    id = "radarvan",
+                    label = "GLA Radar Van (animated)",
+                    detail = "UVRadarVan.W3D (from $modelArcName) — ${anim?.numFrames ?: 0} frames @ ${anim?.frameRate ?: 0}, ${model.meshes.size} meshes",
+                    staticTris = emptyList(),
+                    model = model, anim = anim,
+                    libraries = libraries,
+                    focusCenter = center, focusRadius = radius,
+                    suggestedDistance = radius * 2.6f
+                )
+                log("Radar Van packet ready (model from $modelArcName)")
             } else {
-                log("Radar Van needs W3DZH.big + TexturesZH.big (found: ${tree.bigCount} .big files)")
+                log("Radar Van: UVRadarVan.w3d not found in W3DZH.big / W3D.big / W3DEnglishZH.big, or no texture archive (found: ${tree.bigCount} .big files)")
             }
         } catch (e: OutOfMemoryError) {
             log("Radar Van skipped: out of memory loading its archives")
@@ -340,27 +362,37 @@ object EngineLoader {
 
         // ---- Tournament Tundra (3D scene) ----
         try {
-            val maps = arc("MapsZH.big")
-            val inizh = arc("INIZH.big")
+            var maps = arc("MapsZH.big")
+            var inizh = arc("INIZH.big")
             val w3dList = mutableListOf<BigArchive>()
             arc("W3DZH.big")?.let { w3dList += it }
             arc("W3D.big")?.let { w3dList += it }
-            val texArcs = mutableListOf<BigArchive>()
+            var texArcs = mutableListOf<BigArchive>()
             for (n in listOf("TexturesZH.big", "TerrainZH.big", "Terrain.big")) arc(n)?.let { texArcs += it }
             val libraries = mutableListOf<TextureLibrary>()
             arc("TexturesZH.big")?.let { libraries += TextureLibrary(it) }
             arc("Textures.big")?.let { libraries += TextureLibrary(it) }
             if (maps != null && inizh != null && w3dList.isNotEmpty() && texArcs.isNotEmpty() && libraries.isNotEmpty()) {
-                val mapEntry = maps.entries.first {
+                val inizhArc = inizh!!
+                val mapEntry = maps!!.entries.first {
                     basename(it.name).equals("Tournament Tundra.map", ignoreCase = true)
                 }
-                val map = ZhMap.parse(maps.extract(mapEntry))
+                val map = ZhMap.parse(maps!!.extract(mapEntry))
+                // The map is parsed; the 40 MB archive bytes can go before
+                // the heavy phases start.
+                evictArc("MapsZH.big"); maps = null
                 val hm = map.heightMap!!
                 val heightfield = TerrainHeightfield.fromHeightMap(hm)
-                val texSet = TerrainTextureSet(texArcs, inizh)
-                val bake = TerrainBaker.bake(map.blendTile!!, texSet, pixelsPerCell = 4)
+                var texSet: TerrainTextureSet? = TerrainTextureSet(texArcs, inizhArc)
+                val bake = TerrainBaker.bake(map.blendTile!!, texSet!!, pixelsPerCell = 4)
                 val terrainTris = heightfield.buildTriangles(bake.atlas)
-                extractIni(inizh, iniExtractDir)
+                // The bake consumed the terrain archives (the largest files
+                // in the game). Release them before model extraction peaks.
+                texSet = null
+                texArcs = mutableListOf()
+                evictArc("TerrainZH.big"); evictArc("Terrain.big")
+                extractIni(inizhArc, iniExtractDir)
+                evictArc("INIZH.big"); inizh = null
                 val models = TemplateModels.load(iniExtractDir)
                 val scene = SceneBuilder.build(map, heightfield, terrainTris, models, w3dList, libraries)
                 val w = hm.width * TerrainHeightfield.CELL_WORLD
@@ -373,7 +405,10 @@ object EngineLoader {
                     detail = "${scene.placed.size} objects placed, ${scene.triangles.size} triangles (terrain ${scene.terrainTriangleCount})",
                     staticTris = scene.triangles,
                     model = null, anim = null,
-                    libraries = libraries,
+                    // Static packet: its triangles are already textured, so
+                    // it must not pin the texture archives for its lifetime
+                    // (the animated packet keeps its own library refs).
+                    libraries = emptyList(),
                     focusCenter = center, focusRadius = radius,
                     suggestedDistance = radius * 1.05f,
                     suggestedElevation = 44f
