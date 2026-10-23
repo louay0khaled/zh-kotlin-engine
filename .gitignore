@@ -1,0 +1,16 @@
+# --- Game data: the user's property, NEVER in git ---
+data/
+*.big
+*.BIG
+
+# --- Build output ---
+out/
+.gradle/
+build/
+**/build/
+android/local.properties
+
+# --- Local tooling / scratch ---
+wait_uploads.py
+wait_uploads2.py
+*.log
