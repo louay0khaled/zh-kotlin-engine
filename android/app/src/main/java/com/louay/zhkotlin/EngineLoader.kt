@@ -1,0 +1,340 @@
+package com.louay.zhkotlin
+
+import android.content.ContentResolver
+import android.net.Uri
+import android.provider.DocumentsContract
+import zhe.big.BigArchive
+import zhe.map.ZhMap
+import zhe.render3d.Animator
+import zhe.render3d.HouseColor
+import zhe.render3d.PlacedMesh
+import zhe.render3d.RenderTexture
+import zhe.render3d.RenderTri
+import zhe.render3d.SceneBuilder
+import zhe.render3d.TemplateModels
+import zhe.render3d.TerrainBaker
+import zhe.render3d.TerrainHeightfield
+import zhe.render3d.TerrainTextureSet
+import zhe.render3d.TextureLibrary
+import zhe.render3d.W3dAnimation
+import zhe.render3d.W3dAnimationExtractor
+import zhe.render3d.W3dGeometryExtractor
+import zhe.render3d.W3dModel
+import zhe.w3d.Vec3
+import java.io.File
+import kotlin.math.max
+import kotlin.math.sqrt
+
+/**
+ * One displayable thing for the GL view: either a static triangle soup
+ * (the Tundra scene) or an animated model (posed per frame through the
+ * slice-8 [Animator]), plus the camera framing the probes used.
+ */
+class RenderPacket(
+    val id: String,
+    val label: String,
+    val detail: String,
+    val staticTris: List<RenderTri>,
+    val model: W3dModel?,
+    val anim: W3dAnimation?,
+    val libraries: List<TextureLibrary>,
+    val focusCenter: Vec3,
+    val focusRadius: Float,
+    val suggestedDistance: Float,
+    val suggestedElevation: Float = 30f
+) {
+    val isAnimated: Boolean get() = model != null && anim != null
+
+    @Volatile
+    private var exclusions: Set<String>? = null
+
+    fun modelTrianglesAt(frame: Float): List<RenderTri> {
+        val m = model ?: return emptyList()
+        val a = anim ?: return emptyList()
+        val ex = exclusions ?: ModelTriangles.exclusions(m, libraries).also { exclusions = it }
+        val placed = Animator.placedMeshesAt(m, a, frame)
+        return ModelTriangles.fromPlaced(m, placed, libraries, ex)
+    }
+}
+
+/**
+ * Placed-mesh -> RenderTri conversion for models, mirroring the JVM
+ * render probes (slice 6/8 rules): FX placeholder meshes are skipped,
+ * house-color overlays render only when their texture resolves (or
+ * when they are load-bearing surface), textures resolve through the
+ * layered libraries in order, missing textures fall back to the
+ * deterministic per-mesh flat color.
+ */
+object ModelTriangles {
+
+    fun flatColor(name: String): Int {
+        var h = 0
+        for (c in name) h = h * 31 + c.code
+        val r = 90 + (h and 0x3F)
+        val g = 85 + ((h shr 6) and 0x3F)
+        val b = 70 + ((h shr 12) and 0x1F)
+        return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+    }
+
+    fun exclusions(model: W3dModel, libraries: List<TextureLibrary>): Set<String> {
+        fun resolves(name: String): Boolean = libraries.any { it.resolve(name) != null }
+        val fx = model.meshes.filter { mesh ->
+            val pivotIdx = model.pivotOfMesh[mesh.fullName]
+            val pivotName = pivotIdx?.let { model.pivots.getOrNull(it)?.name } ?: ""
+            pivotName.contains("FX") || mesh.meshName.contains("FX")
+        }.map { it.fullName }.toSet()
+        val house = model.meshes.filter { mesh ->
+            HouseColor.excludesFromRender(mesh) { name -> resolves(name) } &&
+                !HouseColor.isLoadBearing(model, mesh)
+        }.map { it.fullName }.toSet()
+        return fx + house
+    }
+
+    fun fromPlaced(
+        model: W3dModel,
+        placed: List<PlacedMesh>,
+        libraries: List<TextureLibrary>,
+        exclude: Set<String>
+    ): List<RenderTri> {
+        val out = ArrayList<RenderTri>()
+        for (pm in placed) {
+            val mesh = pm.geometry
+            if (mesh.fullName in exclude) continue
+            val pos = pm.positions
+            val nrm = pm.normals
+            val uv = mesh.texcoords
+            val meshTint = if (HouseColor.isHouseColorMesh(mesh)) HouseColor.DEFAULT_TINT else 0xFFFFFF
+            val texCache = HashMap<Int, RenderTexture?>()
+            fun texFor(t: Int): RenderTexture? {
+                val idx = mesh.textureIndexForTriangle(t)
+                if (idx < 0 || idx >= mesh.textureNames.size) return null
+                return texCache.getOrPut(idx) {
+                    val name = mesh.textureNames[idx]
+                    libraries.firstNotNullOfOrNull { it.resolve(name) }
+                }
+            }
+            for (t in 0 until mesh.triCount) {
+                val i0 = mesh.triangles[t * 3]
+                val i1 = mesh.triangles[t * 3 + 1]
+                val i2 = mesh.triangles[t * 3 + 2]
+                fun p(i: Int) = Vec3(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2])
+                fun n(i: Int): Vec3 {
+                    if (nrm != null) return Vec3(nrm[i * 3], nrm[i * 3 + 1], nrm[i * 3 + 2])
+                    return Vec3(0f, 0f, 1f)
+                }
+                val uvArr = if (uv != null) floatArrayOf(
+                    uv[i0 * 2], uv[i0 * 2 + 1], uv[i1 * 2], uv[i1 * 2 + 1], uv[i2 * 2], uv[i2 * 2 + 1]
+                ) else null
+                out += RenderTri(p(i0), p(i1), p(i2), n(i0), n(i1), n(i2), uvArr, texFor(t), flatColor(mesh.fullName), meshTint)
+            }
+        }
+        return out
+    }
+}
+
+/** Read access to the user-picked SAF tree, indexed by lowercase basename. */
+class SafTree(private val resolver: ContentResolver, private val treeUri: Uri) {
+    val files: Map<String, Uri>
+
+    init {
+        val found = LinkedHashMap<String, Uri>()
+        val rootId = DocumentsContract.getTreeDocumentId(treeUri)
+        walk(rootId, 0, found)
+        files = found
+    }
+
+    private fun walk(docId: String, depth: Int, out: MutableMap<String, Uri>) {
+        if (depth > 3 || out.size > 4000) return
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        )
+        resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            while (cursor.moveToNext()) {
+                val childId = cursor.getString(0) ?: continue
+                val name = cursor.getString(1) ?: continue
+                val mime = cursor.getString(2)
+                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    walk(childId, depth + 1, out)
+                } else {
+                    out.putIfAbsent(
+                        name.lowercase(),
+                        DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                    )
+                }
+            }
+        }
+    }
+
+    fun has(basename: String): Boolean = files.containsKey(basename.lowercase())
+
+    fun read(basename: String): ByteArray? {
+        val uri = files[basename.lowercase()] ?: return null
+        return resolver.openInputStream(uri)?.use { it.readBytes() }
+    }
+}
+
+object EngineLoader {
+
+    private fun basename(path: String): String =
+        path.replace('/', '\\').substringAfterLast('\\')
+
+    /** The code-built verification archive, parsed by the real engine. */
+    fun selfTestPacket(): RenderPacket {
+        val arc = BigArchive.parse(SelfTestArchive.buildArchiveBytes())
+        val w3dBytes = arc.extract(SelfTestArchive.W3D_ENTRY)!!
+        val model = W3dGeometryExtractor.extract(SelfTestArchive.W3D_ENTRY, w3dBytes)
+        val anim = W3dAnimationExtractor.extract(SelfTestArchive.W3D_ENTRY, w3dBytes).single()
+        val library = TextureLibrary(arc)
+        val (min, max) = model.placedBounds()
+        val center = Vec3((min.x + max.x) / 2, (min.y + max.y) / 2, (min.z + max.z) / 2)
+        val dx = max.x - min.x; val dy = max.y - min.y; val dz = max.z - min.z
+        val radius = max(1f, sqrt(dx * dx + dy * dy + dz * dz) / 2f)
+        return RenderPacket(
+            id = "selftest",
+            label = "Self-test (built-in, no game data)",
+            detail = "Code-built BIG/W3D/DDS: dish spins, hull bobs — ${anim.numFrames} frames @ ${anim.frameRate}",
+            staticTris = emptyList(),
+            model = model, anim = anim,
+            libraries = listOf(library),
+            focusCenter = center, focusRadius = radius,
+            suggestedDistance = radius * 2.6f
+        )
+    }
+
+    /**
+     * Load every packet the picked folder can support. Each packet is
+     * attempted independently: a missing archive or an out-of-memory
+     * on a huge one skips that packet with a logged reason instead of
+     * taking the app down (first-prototype memory profile: archives
+     * are held as byte arrays, exactly like the JVM harness).
+     */
+    fun loadFromTree(
+        resolver: ContentResolver,
+        treeUri: Uri,
+        iniExtractDir: File,
+        log: (String) -> Unit
+    ): List<RenderPacket> {
+        val tree = SafTree(resolver, treeUri)
+        log("Folder scan: ${tree.files.size} files")
+        val packets = mutableListOf<RenderPacket>()
+
+        fun arc(basename: String): BigArchive? {
+            val bytes = tree.read(basename) ?: return null
+            return try {
+                BigArchive.parse(bytes)
+            } catch (e: Exception) {
+                log("$basename: parse failed (${e.message})")
+                null
+            }
+        }
+
+        // ---- Radar Van (animated model) ----
+        try {
+            val w3dZh = arc("W3DZH.big")
+            val texZh = arc("TexturesZH.big")
+            if (w3dZh != null && texZh != null) {
+                val entry = w3dZh.entries.firstOrNull {
+                    basename(it.name).equals("UVRadarVan.w3d", ignoreCase = true)
+                }
+                if (entry != null) {
+                    val bytes = w3dZh.extract(entry)
+                    val model = W3dGeometryExtractor.extract(entry.name, bytes)
+                    val anim = W3dAnimationExtractor.extract(entry.name, bytes).firstOrNull()
+                    val libraries = mutableListOf(TextureLibrary(texZh))
+                    arc("Textures.big")?.let { libraries += TextureLibrary(it) }
+                    val (min, max) = model.placedBounds()
+                    val center = Vec3((min.x + max.x) / 2, (min.y + max.y) / 2, (min.z + max.z) / 2)
+                    val dx = max.x - min.x; val dy = max.y - min.y; val dz = max.z - min.z
+                    val radius = max(1f, sqrt(dx * dx + dy * dy + dz * dz) / 2f)
+                    packets += RenderPacket(
+                        id = "radarvan",
+                        label = "GLA Radar Van (animated)",
+                        detail = "UVRadarVan.W3D — ${anim?.numFrames ?: 0} frames @ ${anim?.frameRate ?: 0}, ${model.meshes.size} meshes",
+                        staticTris = emptyList(),
+                        model = model, anim = anim,
+                        libraries = libraries,
+                        focusCenter = center, focusRadius = radius,
+                        suggestedDistance = radius * 2.6f
+                    )
+                    log("Radar Van packet ready")
+                } else {
+                    log("UVRadarVan.w3d not found inside W3DZH.big")
+                }
+            } else {
+                log("Radar Van needs W3DZH.big + TexturesZH.big (found: ${tree.files.keys.count { it.endsWith(".big") }} .big files)")
+            }
+        } catch (e: OutOfMemoryError) {
+            log("Radar Van skipped: out of memory loading its archives")
+        } catch (e: Exception) {
+            log("Radar Van failed: ${e.message}")
+        }
+
+        // ---- Tournament Tundra (3D scene) ----
+        try {
+            val maps = arc("MapsZH.big")
+            val inizh = arc("INIZH.big")
+            val w3dList = mutableListOf<BigArchive>()
+            arc("W3DZH.big")?.let { w3dList += it }
+            arc("W3D.big")?.let { w3dList += it }
+            val texArcs = mutableListOf<BigArchive>()
+            for (n in listOf("TexturesZH.big", "TerrainZH.big", "Terrain.big")) arc(n)?.let { texArcs += it }
+            val libraries = mutableListOf<TextureLibrary>()
+            arc("TexturesZH.big")?.let { libraries += TextureLibrary(it) }
+            arc("Textures.big")?.let { libraries += TextureLibrary(it) }
+            if (maps != null && inizh != null && w3dList.isNotEmpty() && texArcs.isNotEmpty() && libraries.isNotEmpty()) {
+                val mapEntry = maps.entries.first {
+                    basename(it.name).equals("Tournament Tundra.map", ignoreCase = true)
+                }
+                val map = ZhMap.parse(maps.extract(mapEntry))
+                val hm = map.heightMap!!
+                val heightfield = TerrainHeightfield.fromHeightMap(hm)
+                val texSet = TerrainTextureSet(texArcs, inizh)
+                val bake = TerrainBaker.bake(map.blendTile!!, texSet, pixelsPerCell = 4)
+                val terrainTris = heightfield.buildTriangles(bake.atlas)
+                extractIni(inizh, iniExtractDir)
+                val models = TemplateModels.load(iniExtractDir)
+                val scene = SceneBuilder.build(map, heightfield, terrainTris, models, w3dList, libraries)
+                val w = hm.width * TerrainHeightfield.CELL_WORLD
+                val h = hm.height * TerrainHeightfield.CELL_WORLD
+                val center = Vec3(w / 2f, h / 2f, 110f)
+                val radius = sqrt(w * w + h * h) / 2f
+                packets += RenderPacket(
+                    id = "tundra",
+                    label = "Tournament Tundra (3D scene)",
+                    detail = "${scene.placed.size} objects placed, ${scene.triangles.size} triangles (terrain ${scene.terrainTriangleCount})",
+                    staticTris = scene.triangles,
+                    model = null, anim = null,
+                    libraries = libraries,
+                    focusCenter = center, focusRadius = radius,
+                    suggestedDistance = radius * 1.05f,
+                    suggestedElevation = 44f
+                )
+                log("Tundra packet ready: ${scene.placed.size} objects placed")
+            } else {
+                log("Tundra needs MapsZH.big + INIZH.big + W3D(ZH).big + terrain/textures archives")
+            }
+        } catch (e: OutOfMemoryError) {
+            log("Tundra skipped: out of memory loading its archives")
+        } catch (e: Exception) {
+            log("Tundra failed: ${e.message}")
+        }
+
+        return packets
+    }
+
+    /** Flatten INIZH.big's .ini entries into [dir] in the out/extract layout TemplateModels expects. */
+    private fun extractIni(inizh: BigArchive, dir: File) {
+        val existing = dir.listFiles { f -> f.name.endsWith(".ini", ignoreCase = true) }?.size ?: 0
+        if (existing >= 100) return
+        dir.mkdirs()
+        for (entry in inizh.entries) {
+            if (!entry.name.endsWith(".ini", ignoreCase = true)) continue
+            val flat = entry.name.replace('\\', '_').replace('/', '_')
+            val outFile = File(dir, flat)
+            if (!outFile.exists()) outFile.writeBytes(inizh.extract(entry))
+        }
+    }
+}
