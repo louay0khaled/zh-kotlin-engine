@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Stage-1 build + proof harness: compiles every Kotlin source with the
+# standalone kotlinc (no Gradle, no Android SDK) and runs the test suite
+# and the real-asset probe.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+export JAVA_HOME="${JAVA_HOME:-$HOME/workspace/tools/jdk}"
+export PATH="$JAVA_HOME/bin:$PATH"
+KOTLINC="${KOTLINC:-$HOME/workspace/tools/kotlinc/bin/kotlinc}"
+
+mkdir -p out
+# shellcheck disable=SC2046
+"$KOTLINC" $(find src -name '*.kt' | sort) -include-runtime -d out/stage1.jar
+
+echo "================ TESTS ================"
+java -jar out/stage1.jar test
+
+echo "================ REAL ASSET PROBE ================"
+java -jar out/stage1.jar probe
+
+echo "================ MAP PROBE ================"
+"$KOTLINC" -cp out/stage1.jar probe-src/MapProbe.kt -include-runtime -d out/map-probe.jar
+java -Djava.awt.headless=true -cp out/map-probe.jar:out/stage1.jar probe.MapProbeKt \
+  "$HOME/workspace/user/files/MapsZH_2_7444.big" \
+  "$HOME/workspace/user/files/MapCache_3_gswh.ini" \
+  out | tee out/map-probe.txt
+
+echo "================ SIM PROBE (stage 3) ================"
+"$KOTLINC" -cp out/stage1.jar probe-src/SimProbe.kt -include-runtime -d out/sim-probe.jar
+java -Djava.awt.headless=true -cp out/sim-probe.jar:out/stage1.jar probe.SimProbeKt \
+  out/extract \
+  "$HOME/workspace/user/files/MapsZH_2_7444.big" | tee out/sim-probe.txt
+
+echo "================ TEXTURED RENDER (stage 2, real texels) ================"
+if [ -f data/TexturesZH.big ] || [ -f data/TerrainZH.big ] || [ -f data/Terrain.big ]; then
+  "$KOTLINC" -cp out/stage1.jar probe-src/MapTexturedRender.kt -include-runtime -d out/map-textured-render.jar
+  # Texture archives in resolution order; each is optional.
+  TEXARGS=()
+  [ -f data/TexturesZH.big ] && TEXARGS+=(data/TexturesZH.big)
+  [ -f data/TerrainZH.big ] && TEXARGS+=(data/TerrainZH.big)
+  [ -f data/Terrain.big ] && TEXARGS+=(data/Terrain.big)
+  for m in "Tournament Tundra.map" "Whiteout.map" "MD_USA03.map" "TheFrontline.map"; do
+    java -Djava.awt.headless=true -cp out/map-textured-render.jar:out/stage1.jar probe.MapTexturedRenderKt \
+      "$HOME/workspace/user/files/MapsZH_2_7444.big" \
+      "$HOME/workspace/user/files/INIZH_0_awf8.big" \
+      "${TEXARGS[@]}" "$m" 4
+  done
+else
+  echo "no texture archives in data/; textured render skipped"
+fi
+
+echo "================ REPLAY VIDEO (stage 3 slice 4) ================"
+if command -v ffmpeg >/dev/null 2>&1; then
+  "$KOTLINC" -cp out/stage1.jar probe-src/ReplayRender.kt -include-runtime -d out/replay-render.jar
+  java -Djava.awt.headless=true -cp out/replay-render.jar:out/stage1.jar probe.ReplayRenderKt \
+    out/extract \
+    "$HOME/workspace/user/files/MapsZH_2_7444.big" | tee out/replay-probe.txt
+else
+  echo "ffmpeg not found; replay video skipped"
+fi
+
+echo "================ AUDIO PROBE (stage 4 slice 5) ================"
+if [ -f data/AudioZH.big ] || [ -f data/AudioEnglishZH.big ] || [ -f data/SpeechZH.big ] || [ -f data/SpeechEnglishZH.big ]; then
+  "$KOTLINC" -cp out/stage1.jar probe-src/AudioProbe.kt -include-runtime -d out/audio-probe.jar
+  java -Xmx3g -Djava.awt.headless=true -cp out/audio-probe.jar:out/stage1.jar probe.AudioProbeKt \
+    out/extract \
+    "$HOME/workspace/user/files/MapsZH_2_7444.big" \
+    data | tee out/audio-probe.txt
+else
+  echo "no audio archives in data/; audio probe skipped"
+fi
+
+echo "================ RENDER3D PROBE (stage 4 slice 6) ================"
+if [ -f "$HOME/workspace/user/files/W3DZH.big" ] && [ -f data/TexturesZH.big ]; then
+  "$KOTLINC" -cp out/stage1.jar probe-src/Render3dProbe.kt -include-runtime -d out/render3d-probe.jar
+  java -Djava.awt.headless=true -cp out/render3d-probe.jar:out/stage1.jar probe.Render3dProbeKt \
+    "$HOME/workspace/user/files/W3DZH.big" \
+    data/TexturesZH.big \
+    out | tee out/render3d-probe.txt
+else
+  echo "W3DZH.big or TexturesZH.big missing; render3d probe skipped"
+fi
+
+echo "================ ANIM PROBE (stage 4 slice 8) ================"
+if [ -f out/merged/w3d-layered.big ] && [ -f out/merged/tex-layered.big ]; then
+  "$KOTLINC" -cp out/stage1.jar probe-src/AnimProbe.kt -include-runtime -d out/anim-probe.jar
+  java -Xmx2g -Djava.awt.headless=true -cp out/anim-probe.jar:out/stage1.jar probe.AnimProbeKt \
+    out/merged/w3d-layered.big \
+    out/merged/tex-layered.big \
+    out | tee out/anim-probe.txt
+else
+  echo "merged archives missing; anim probe skipped"
+fi
+
+echo "================ SCENE RENDER (stage 4 slice 7) ================"
+if [ -f "$HOME/workspace/user/files/W3DZH.big" ] && [ -f "$HOME/workspace/user/files/MapsZH_2_7444.big" ] \
+   && [ -f "$HOME/workspace/user/files/INIZH_0_awf8.big" ] \
+   && [ -f data/TexturesZH.big ] && [ -f data/TerrainZH.big ] && [ -f data/Terrain.big ]; then
+  "$KOTLINC" -cp out/stage1.jar probe-src/SceneRenderProbe.kt -include-runtime -d out/scene-probe.jar
+  java -Djava.awt.headless=true -cp out/scene-probe.jar:out/stage1.jar probe.SceneRenderProbeKt \
+    "$HOME/workspace/user/files/MapsZH_2_7444.big" \
+    "$HOME/workspace/user/files/INIZH_0_awf8.big" \
+    out/extract \
+    "$HOME/workspace/user/files/W3DZH.big" \
+    data/TexturesZH.big \
+    data/TerrainZH.big \
+    data/Terrain.big \
+    out | tee out/scene-probe.txt
+else
+  echo "scene archives missing; scene render skipped"
+fi
