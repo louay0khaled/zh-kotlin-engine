@@ -37,11 +37,24 @@ android {
             // The engine core is shared with the JVM build (../build.sh):
             // the same zhe.* sources compile for Android unchanged.
             // No copy is kept here — edit the core once, both runtimes move.
-            java.srcDirs("src/main/java", "../../src/main/kotlin")
-            // zhe/Main.kt is the JVM CLI harness entry (imports the test/probe
-            // suites from src/test, which are not part of the app) — the app
-            // enters through its own Activity instead.
-            java.exclude("zhe/Main.kt")
+            // The engine packages are listed explicitly instead of pointing at
+            // ../../src/main/kotlin as a whole: the file sitting at the zhe
+            // package root, Main.kt, is the JVM CLI harness entry (it imports
+            // the test/probe suites from src/test, which are not part of the
+            // app) — the app enters through its own Activity. If a new zhe
+            // subpackage is added to the engine, add its directory here too.
+            java.srcDirs(
+                "src/main/java",
+                "../../src/main/kotlin/zhe/audio",
+                "../../src/main/kotlin/zhe/big",
+                "../../src/main/kotlin/zhe/dds",
+                "../../src/main/kotlin/zhe/ini",
+                "../../src/main/kotlin/zhe/io",
+                "../../src/main/kotlin/zhe/map",
+                "../../src/main/kotlin/zhe/render3d",
+                "../../src/main/kotlin/zhe/sim",
+                "../../src/main/kotlin/zhe/w3d"
+            )
         }
     }
 }
