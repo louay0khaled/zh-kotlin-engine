@@ -1486,6 +1486,129 @@ is one synchronized cursor, so parallel entry reads serialize;
 and the SAF route — only used when all-files access is declined —
 still pays the whole-archive memory cost it always did.
 
+## Stage 4 — playable prototype v1 (slice 12)
+
+The viewer is now a game: a human player (touch) against the
+deterministic SkirmishAi in a real skirmish on Tournament Tundra,
+over the unchanged slices 1–11 kernel.
+
+**Controller** (`zhe.game.GameSession`, new package — registered in
+the Android module's srcDirs): setup mirrors the proven slice-4
+match exactly (map statics neutral; each side scenario-given its
+faction's CommandCenter + vehicle factory + supply structure at its
+real player start, one hauler, DefaultStartingCash; factory rally
+points toward the enemy). The AI side is a `SkirmishAi` registered
+for that player only. The human side gets ONE assist — the join half
+of the AI's economy step (an idle human hauler joins the supply
+loop) — plus its elimination check; every other human decision goes
+through the public API: `orderMove` / `orderAttackMove` (3-wide
+formation offsets, id order), `orderAttack` (an attack-move onto the
+target's CURRENT position — the kernel has no focus-fire order, and
+none was invented), `orderStop` (a hauling truck leaves the loop;
+two small kernel additions serve this: `Simulation.cancelSupplyHaul`
+and `Simulation.factoryQueueItems`), `enqueueProduction` /
+`factoryQueue` / `productsOf` / `setRallyPoint` (delegating to the
+kernel's factory production), and an immutable `GameSnapshot`
+(tick, outcome, per-player cash/army/structures, per-entity
+position/health-permille/presentation facing). Facing is derived
+from movement deltas in the snapshot layer only — it never feeds
+the kernel, so the determinism contract is untouched: the class
+adds no randomness and reads no wall clock, and it is documented
+single-threaded (owner serializes step/orders/snapshot).
+
+**Proof**: `GameTests.kt` (+60 checks; suite 944 → **1004**) pins
+the API semantics synthetically, including a scripted match to a
+real elimination (HUMAN_WON, digests identical ×2). On real data,
+`probe-src/GameProbe.kt` (wired into build.sh) drives a scripted
+human through GameSession ONLY (SkirmishAi's production numbers,
+6-unit attack-move waves, no defense/economy script) against the
+GLA AI on the real Tundra + grid: **the script won at tick 4,177 —
+15 combat units produced, 11 supply deliveries, 23 deaths** —
+digest `b9ca283d…` identical across both runs. The slice-4 match
+digest is unchanged (`4c1560ff…`).
+
+**Phone screen** (`GameActivity` + renderer/input extensions):
+the Tundra packet's scene is the static board; units/structures
+render dynamically from the latest snapshot (per-template
+`ModelRenderData` resolved lazily through the same INI→W3D chain,
+transformed by position + snapshot facing, with flat health bars
+and selection discs). The sim runs on its own thread at the
+session rate; UI commands travel through a lock-free queue the sim
+thread drains (the session's single-thread contract holds); the GL
+thread reads only the published snapshot and rebuilds dynamic
+triangles only when the snapshot changes. Camera: fixed RTS tilt
+(50°), two-finger pan, pinch zoom, starting over the human base.
+Controls: tap own = select, drag = box select, tap ground = move,
+tap enemy = attack, tap ground with a factory selected = rally
+point, production panel built from the selected factory's real
+catalog (cost + queue counts), Stop button, HUD with cash / units
+/ structures / match clock / outcome banner. Ground picking
+ray-marches the heightfield mesh through the renderer's inverse
+VP matrix.
+
+**Two game folders (owner's order, 2026-10-24)**: Zero Hour and
+the classic base game live in SEPARATE folders on his phone, so
+each has its own picker (in-app browser or per-folder SAF),
+persisted independently (`zh_path`/`classic_path`,
+`zh_uri`/`classic_uri`; the pre-slice-12 single path migrates to
+the ZH slot). `LayeredSource` presents the union with retail
+layering — ZH shadows a same-named base archive; the per-type
+search orders (W3DZH → W3D → W3DEnglishZH, ...) run across both
+folders. His stated layout is the built-in default when it exists
+on the device: ZH = the "Command and Conquer Generals Zero Hour
+Steam Edition" folder itself, Classic = its `ZH_Generals`
+subfolder. Separately, if a picked folder holds none of a game's
+marker archives but a child does, the child becomes that game's
+root and the status says "(child of selected folder)". The status
+names each game's resolved root and, for every archive opened,
+which folder served it — a pasted status is now a complete
+diagnosis.
+
+**Build-#26 audit — "only the Radar Van appears"** (his device
+report): what code inspection PROVES, and what changed —
+(1) The old Tundra failure output was a single log line, and the
+View button overwrote the status with the current packet's detail:
+the reason vanished exactly when he went looking. The full load
+report is now pinned under every view. (2) Missing prerequisites
+were one lumped sentence naming nothing; they are now enumerated
+by archive. (3) The map-entry lookup used `first{}`, whose bare
+exception has a null message — indistinguishable from silence; it
+is now an explicit "FAILED at parse map" reason, and every packet /
+match failure carries its step (open archives / parse map / bake
+terrain / extract INI / build scene / build match). (4) A real
+memory aggravator: the Radar Van and Tundra blocks each built
+their own pair of texture libraries, and `TextureLibrary` caches
+decoded textures per instance — every shared texture was decoded
+twice and both copies lived through the scene build's peak. One
+shared pair is now built per load. REFUTED as framed: the old
+single-root FileTree walk (recursive, depth 5) DID reach the
+`ZH_Generals` child's archives by basename — indexing depth was
+not the failure line (the van itself, a base-game model, loaded).
+Still UNPROVEN (needs his status paste from the new build): which
+handled path build #26 took on his phone (named missing archive
+vs OOM at a named step vs an exception) — the old status predates
+the report format that can answer this; and whether a same-named
+mod archive shadowed a retail one under the old single-root
+`putIfAbsent` scan — the two-root layering removes that class for
+game archives, and the origin lines expose it if it ever recurs.
+
+**Honest v1 limits**: no construction/dozer building and no
+power mechanic (the kernel models neither — bases are
+scenario-given, as in slice 4); no upgrades, superweapons, map
+scripts, saves, multiplayer, or faction/map choice (America human
+vs GLA AI on Tundra only). Neutral map statics destroyed in the
+sim keep rendering (their triangles are baked into the board);
+player-owned entities are dynamic and disappear correctly.
+Dynamic triangles are rebuilt per snapshot and re-uploaded per
+frame (the slice-9 dynamic path) — per-template GPU VBOs with a
+matrix uniform are the known next optimization. Unit models
+render in bind pose (no per-unit animation playback yet), health
+bars are flat world-space quads (not billboards), and picking
+intersects the terrain mesh only. The SAF route still pays
+whole-archive memory, so on SAF the match build can run out of
+memory where the direct-file route fits — the status will name
+the step if it happens.
+
 ## Honest gaps — what is NOT parsed yet
 
 - **Terrain texture pixels**: the sampling pipeline is implemented

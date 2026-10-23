@@ -32,6 +32,12 @@ java -Djava.awt.headless=true -cp out/sim-probe.jar:out/stage1.jar probe.SimProb
   out/extract \
   "$HOME/workspace/user/files/MapsZH_2_7444.big" | tee out/sim-probe.txt
 
+echo "================ GAME PROBE (stage 4 slice 12: scripted human vs AI) ================"
+"$KOTLINC" -cp out/stage1.jar probe-src/GameProbe.kt -include-runtime -d out/game-probe.jar
+java -Djava.awt.headless=true -cp out/game-probe.jar:out/stage1.jar probe.GameProbeKt \
+  out/extract \
+  "$HOME/workspace/user/files/MapsZH_2_7444.big" | tee out/game-probe.txt
+
 echo "================ TEXTURED RENDER (stage 2, real texels) ================"
 if [ -f data/TexturesZH.big ] || [ -f data/TerrainZH.big ] || [ -f data/Terrain.big ]; then
   "$KOTLINC" -cp out/stage1.jar probe-src/MapTexturedRender.kt -include-runtime -d out/map-textured-render.jar
