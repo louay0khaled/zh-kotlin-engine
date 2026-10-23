@@ -1,0 +1,2025 @@
+{
+ "userdata_enum_tables": {
+  "0x9d3c54": {
+   "names": [
+    "NONE",
+    "MIN",
+    "STRETCH_NO_CLOUDS",
+    "HALF_CLOUDS",
+    "NO_CLOUDS",
+    "STRETCH_CLOUDS",
+    "NO_WATER",
+    "MAX",
+    "AUTOMATIC",
+    "DISABLE"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "GlobalData::s_GlobalDataFieldParseTable",
+     "TerrainLOD"
+    ]
+   ]
+  },
+  "0x9f2f88": {
+   "names": [
+    "NONE",
+    "MORNING",
+    "AFTERNOON",
+    "EVENING",
+    "NIGHT"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "GlobalData::s_GlobalDataFieldParseTable",
+     "TimeOfDay"
+    ]
+   ]
+  },
+  "0x9f2fa0": {
+   "names": [
+    "NORMAL",
+    "SNOWY"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "GlobalData::s_GlobalDataFieldParseTable",
+     "Weather"
+    ]
+   ]
+  },
+  "0x9d3c40": {
+   "names": [
+    "PRISTINE",
+    "DAMAGED",
+    "REALLYDAMAGED",
+    "RUBBLE"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "GlobalData::s_GlobalDataFieldParseTable",
+     "MovementPenaltyDamageState"
+    ]
+   ]
+  },
+  "0xa03ce0": {
+   "names": [
+    "INVALID",
+    "NOT_ON_RADAR",
+    "STRUCTURE",
+    "UNIT",
+    "LOCAL_UNIT_ONLY"
+   ],
+   "parser": "INI::parseByteSizedIndexList",
+   "used_by": [
+    [
+     "ThingTemplate::s_objectFieldParseTable",
+     "RadarPriority"
+    ]
+   ]
+  },
+  "0xa03d08": {
+   "names": [
+    "Yes",
+    "Ignore_Prerequisites",
+    "No",
+    "Only_By_AI"
+   ],
+   "parser": "INI::parseByteSizedIndexList",
+   "used_by": [
+    [
+     "ThingTemplate::s_objectFieldParseTable",
+     "Buildable"
+    ]
+   ]
+  },
+  "0xa03cf8": {
+   "names": [
+    "INVALID",
+    "APPEARS_AT_RALLY_POINT",
+    "PLACED_BY_PLAYER"
+   ],
+   "parser": "INI::parseByteSizedIndexList",
+   "used_by": [
+    [
+     "ThingTemplate::s_objectFieldParseTable",
+     "BuildCompletion"
+    ]
+   ]
+  },
+  "0xa03d1c": {
+   "names": [
+    "NONE",
+    "STRUCTURE",
+    "INFANTRY",
+    "VEHICLE",
+    "SHRUBBERY",
+    "MISC_MAN_MADE",
+    "MISC_NATURAL",
+    "DEBRIS",
+    "SYSTEM",
+    "AUDIO",
+    "TEST",
+    "FOR_REVIEW",
+    "ROAD",
+    "WAYPOINT"
+   ],
+   "parser": "INI::parseByteSizedIndexList",
+   "used_by": [
+    [
+     "ThingTemplate::s_objectFieldParseTable",
+     "EditorSorting"
+    ]
+   ]
+  },
+  "0xa03d58": {
+   "names": [
+    "SHADOW_DECAL",
+    "SHADOW_VOLUME",
+    "SHADOW_PROJECTION",
+    "SHADOW_DYNAMIC_PROJECTION",
+    "SHADOW_DIRECTIONAL_PROJECTION",
+    "SHADOW_ALPHA_DECAL",
+    "SHADOW_ADDITIVE_DECAL"
+   ],
+   "parser": "INI::parseBitString8",
+   "used_by": [
+    [
+     "ThingTemplate::s_objectFieldParseTable",
+     "Shadow"
+    ]
+   ]
+  },
+  "0x9e7db8": {
+   "names": [
+    "NORMAL",
+    "NONE",
+    "CRUSHED",
+    "BURNED",
+    "EXPLODED",
+    "POISONED",
+    "TOPPLED",
+    "FLOODED",
+    "SUICIDED",
+    "LASERED",
+    "DETONATED",
+    "SPLATTED",
+    "POISONED_BETA",
+    "EXTRA_2",
+    "EXTRA_3",
+    "EXTRA_4",
+    "EXTRA_5",
+    "EXTRA_6",
+    "EXTRA_7",
+    "EXTRA_8",
+    "POISONED_GAMMA"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "WeaponTemplate::TheWeaponTemplateFieldParseTable",
+     "DeathType"
+    ]
+   ]
+  },
+  "0x9e7e30": {
+   "names": [
+    "SELF",
+    "ALLIES",
+    "ENEMIES",
+    "NEUTRALS",
+    "SUICIDE",
+    "NOT_SIMILAR",
+    "NOT_AIRBORNE"
+   ],
+   "parser": "INI::parseBitString32",
+   "used_by": [
+    [
+     "WeaponTemplate::TheWeaponTemplateFieldParseTable",
+     "RadiusDamageAffects"
+    ]
+   ]
+  },
+  "0x9e7e50": {
+   "names": [
+    "ALLIES",
+    "ENEMIES",
+    "STRUCTURES",
+    "SHRUBBERY",
+    "PROJECTILES",
+    "WALLS",
+    "SMALL_MISSILES",
+    "BALLISTIC_MISSILES",
+    "CONTROLLED_STRUCTURES"
+   ],
+   "parser": "INI::parseBitString32",
+   "used_by": [
+    [
+     "WeaponTemplate::TheWeaponTemplateFieldParseTable",
+     "ProjectileCollidesWith"
+    ]
+   ]
+  },
+  "0x9e7e10": {
+   "names": [
+    "YES",
+    "NO",
+    "RETURN_TO_BASE"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "WeaponTemplate::TheWeaponTemplateFieldParseTable",
+     "AutoReloadsClip"
+    ]
+   ]
+  },
+  "0x9e7e20": {
+   "names": [
+    "PER_SHOT",
+    "PER_ATTACK",
+    "PER_CLIP"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "WeaponTemplate::TheWeaponTemplateFieldParseTable",
+     "PreAttackType"
+    ]
+   ]
+  },
+  "0x9e8b2c": {
+   "names": [
+    "NONE",
+    "WEAPON_EXPLOSION",
+    "SCORCHMARK",
+    "DUST_TRAIL",
+    "BUILDUP",
+    "DEBRIS_TRAIL",
+    "UNIT_DAMAGE_FX",
+    "DEATH_EXPLOSION",
+    "SEMI_CONSTANT",
+    "CONSTANT",
+    "WEAPON_TRAIL",
+    "AREA_EFFECT",
+    "CRITICAL",
+    "ALWAYS_RENDER"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "(unassigned)",
+     "Priority"
+    ]
+   ]
+  },
+  "0x9e8ac0": {
+   "names": [
+    "NONE",
+    "ADDITIVE",
+    "ALPHA",
+    "ALPHA_TEST",
+    "MULTIPLY"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "(unassigned)",
+     "Shader"
+    ]
+   ]
+  },
+  "0x9e8ad8": {
+   "names": [
+    "NONE",
+    "PARTICLE",
+    "DRAWABLE",
+    "STREAK",
+    "VOLUME_PARTICLE",
+    "SMUDGE"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "(unassigned)",
+     "Type"
+    ]
+   ]
+  },
+  "0x9e8af4": {
+   "names": [
+    "NONE",
+    "ORTHO",
+    "SPHERICAL",
+    "HEMISPHERICAL",
+    "CYLINDRICAL",
+    "OUTWARD"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "(unassigned)",
+     "VelocityType"
+    ]
+   ]
+  },
+  "0x9e8b10": {
+   "names": [
+    "NONE",
+    "POINT",
+    "LINE",
+    "BOX",
+    "SPHERE",
+    "CYLINDER"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "(unassigned)",
+     "VolumeType"
+    ]
+   ]
+  },
+  "0x9e8b68": {
+   "names": [
+    "NONE",
+    "Unused",
+    "PingPong",
+    "Circular"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "(unassigned)",
+     "WindMotion"
+    ]
+   ]
+  },
+  "0x9e74d0": {
+   "names": [
+    "GROUND",
+    "WATER",
+    "CLIFF",
+    "AIR",
+    "RUBBLE"
+   ],
+   "parser": "INI::parseBitString32",
+   "used_by": [
+    [
+     "TheFieldParse",
+     "Surfaces"
+    ]
+   ]
+  },
+  "0x9e7510": {
+   "names": [
+    "NO_Z_MOTIVE_FORCE",
+    "SEA_LEVEL",
+    "SURFACE_RELATIVE_HEIGHT",
+    "ABSOLUTE_HEIGHT",
+    "FIXED_SURFACE_RELATIVE_HEIGHT",
+    "FIXED_ABSOLUTE_HEIGHT",
+    "FIXED_RELATIVE_TO_GROUND_AND_BUILDINGS",
+    "RELATIVE_TO_HIGHEST_LAYER"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "TheFieldParse",
+     "ZAxisBehavior"
+    ]
+   ]
+  },
+  "0x9e74e8": {
+   "names": [
+    "TWO_LEGS",
+    "FOUR_WHEELS",
+    "TREADS",
+    "HOVER",
+    "THRUST",
+    "WINGS",
+    "CLIMBER",
+    "OTHER",
+    "MOTORCYCLE"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "TheFieldParse",
+     "Appearance"
+    ]
+   ]
+  },
+  "0x9e7534": {
+   "names": [
+    "MOVES_BACK",
+    "MOVES_MIDDLE",
+    "MOVES_FRONT"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "TheFieldParse",
+     "GroupMovementPriority"
+    ]
+   ]
+  },
+  "0xa0d254": {
+   "names": [
+    "NORMAL",
+    "NONE",
+    "CRUSHED",
+    "BURNED",
+    "EXPLODED",
+    "POISONED",
+    "TOPPLED",
+    "FLOODED",
+    "SUICIDED",
+    "LASERED",
+    "DETONATED",
+    "SPLATTED",
+    "POISONED_BETA",
+    "EXTRA_2",
+    "EXTRA_3",
+    "EXTRA_4",
+    "EXTRA_5",
+    "EXTRA_6",
+    "EXTRA_7",
+    "EXTRA_8",
+    "POISONED_GAMMA"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "dataFieldParse",
+     "DeathType"
+    ]
+   ]
+  },
+  "0x9e3080": {
+   "names": [
+    "NONE",
+    "WEAPON_EXPLOSION",
+    "SCORCHMARK",
+    "DUST_TRAIL",
+    "BUILDUP",
+    "DEBRIS_TRAIL",
+    "UNIT_DAMAGE_FX",
+    "DEATH_EXPLOSION",
+    "SEMI_CONSTANT",
+    "CONSTANT",
+    "WEAPON_TRAIL",
+    "AREA_EFFECT",
+    "CRITICAL",
+    "ALWAYS_RENDER"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "TheStaticGameLODFieldParseTable",
+     "MinParticlePriority"
+    ],
+    [
+     "TheStaticGameLODFieldParseTable",
+     "MinParticleSkipPriority"
+    ]
+   ]
+  },
+  "0xa1dacc": {
+   "names": [
+    "MANUAL",
+    "LOOP",
+    "ONCE",
+    "LOOP_PINGPONG",
+    "LOOP_BACKWARDS",
+    "ONCE_BACKWARDS"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "(unassigned)",
+     "AnimationMode"
+    ]
+   ]
+  },
+  "0xa1dae8": {
+   "names": [
+    "RANDOMSTART",
+    "START_FRAME_FIRST",
+    "START_FRAME_LAST",
+    "ADJUST_HEIGHT_BY_CONSTRUCTION_PERCENT",
+    "PRISTINE_BONE_POS_IN_FINAL_FRAME",
+    "MAINTAIN_FRAME_ACROSS_STATES",
+    "RESTART_ANIM_WHEN_COMPLETE",
+    "MAINTAIN_FRAME_ACROSS_STATES2",
+    "MAINTAIN_FRAME_ACROSS_STATES3",
+    "MAINTAIN_FRAME_ACROSS_STATES4"
+   ],
+   "parser": "INI::parseBitString32",
+   "used_by": [
+    [
+     "(unassigned)",
+     "Flags"
+    ]
+   ]
+  },
+  "0xa06788": {
+   "names": [
+    "ATTACKING",
+    "MOVING",
+    "USING_ABILITY",
+    "FIRING_PRIMARY",
+    "FIRING_SECONDARY",
+    "FIRING_TERTIARY",
+    "NO_BLACK_MARKET",
+    "TAKING_DAMAGE",
+    "RIDERS_ATTACKING"
+   ],
+   "parser": "INI::parseBitString32",
+   "used_by": [
+    [
+     "dataFieldParse",
+     "StealthForbiddenConditions"
+    ]
+   ]
+  },
+  "0x9e10b8": {
+   "names": [
+    "LOWEST",
+    "LOW",
+    "NORMAL",
+    "HIGH",
+    "CRITICAL"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "(unassigned)",
+     "Priority"
+    ]
+   ]
+  },
+  "0x9e10d0": {
+   "names": [
+    "UI",
+    "WORLD",
+    "SHROUDED",
+    "GLOBAL",
+    "VOICE",
+    "PLAYER",
+    "ALLIES",
+    "ENEMIES",
+    "EVERYONE"
+   ],
+   "parser": "INI::parseBitString32",
+   "used_by": [
+    [
+     "(unassigned)",
+     "Type"
+    ]
+   ]
+  },
+  "0x9e10f8": {
+   "names": [
+    "LOOP",
+    "RANDOM",
+    "ALL",
+    "POSTDELAY",
+    "INTERRUPT"
+   ],
+   "parser": "INI::parseBitString32",
+   "used_by": [
+    [
+     "(unassigned)",
+     "Control"
+    ]
+   ]
+  },
+  "0xa0cb6c": {
+   "names": [
+    "SET_NORMAL",
+    "SET_NORMAL_UPGRADED",
+    "SET_FREEFALL",
+    "SET_WANDER",
+    "SET_PANIC",
+    "SET_TAXIING",
+    "SET_SUPERSONIC",
+    "SET_SLUGGISH"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "dataFieldParse",
+     "AttackLocomotorType"
+    ],
+    [
+     "dataFieldParse",
+     "ReturnForAmmoLocomotorType"
+    ]
+   ]
+  },
+  "0x9e16b4": {
+   "names": [
+    "NONE",
+    "ATTACK_DAMAGE_AREA",
+    "ATTACK_SCATTER_AREA",
+    "ATTACK_CONTINUE_AREA",
+    "GUARD_AREA",
+    "EMERGENCY_REPAIR",
+    "FRIENDLY_SPECIALPOWER",
+    "OFFENSIVE_SPECIALPOWER",
+    "SUPERWEAPON_SCATTER_AREA",
+    "PARTICLECANNON",
+    "A10STRIKE",
+    "CARPETBOMB",
+    "DAISYCUTTER",
+    "PARADROP",
+    "SPYSATELLITE",
+    "SPECTREGUNSHIP",
+    "HELIX_NAPALM_BOMB",
+    "NUCLEARMISSILE",
+    "EMPPULSE",
+    "ARTILLERYBARRAGE",
+    "NAPALMSTRIKE",
+    "CLUSTERMINES",
+    "SCUDSTORM",
+    "ANTHRAXBOMB",
+    "AMBUSH",
+    "RADAR",
+    "SPYDRONE",
+    "FRENZY",
+    "CLEARMINES",
+    "AMBULANCE"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "(unassigned)",
+     "RadiusCursorType"
+    ]
+   ]
+  },
+  "0xa1dabc": {
+   "names": [
+    "PRIMARY",
+    "SECONDARY",
+    "TERTIARY"
+   ],
+   "parser": "INI::parseBitString32",
+   "used_by": [
+    [
+     "(unassigned)",
+     "ProjectileBoneFeedbackEnabledSlots"
+    ]
+   ]
+  },
+  "0x9e9180": {
+   "names": [
+    "SELF",
+    "ALLIES",
+    "ENEMIES",
+    "NEUTRALS",
+    "SUICIDE",
+    "NOT_SIMILAR",
+    "NOT_AIRBORNE"
+   ],
+   "parser": "INI::parseBitString32",
+   "used_by": [
+    [
+     "dataFieldParse",
+     "DoesNotAffect"
+    ]
+   ]
+  },
+  "0x9f52b0": {
+   "names": [
+    "ENEMIES",
+    "NEUTRAL",
+    "ALLIES"
+   ],
+   "parser": "INI::parseBitString32",
+   "used_by": [
+    [
+     "dataFieldParse",
+     "DetonatedBy"
+    ]
+   ]
+  },
+  "0x9e63ac": {
+   "names": [
+    "PLAYER",
+    "OBJECT"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "UpgradeTemplate::m_upgradeFieldParseTable",
+     "Type"
+    ]
+   ]
+  },
+  "0xa02734": {
+   "names": [
+    "ACT_NONE",
+    "ACT_UPGRADE_RADAR",
+    "ACT_SUPERPOWER"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "UpgradeTemplate::m_upgradeFieldParseTable",
+     "AcademyClassify"
+    ]
+   ]
+  },
+  "0x9e7764": {
+   "names": [
+    "SHADOW_DECAL",
+    "SHADOW_VOLUME",
+    "SHADOW_PROJECTION",
+    "SHADOW_DYNAMIC_PROJECTION",
+    "SHADOW_DIRECTIONAL_PROJECTION",
+    "SHADOW_ALPHA_DECAL",
+    "SHADOW_ADDITIVE_DECAL"
+   ],
+   "parser": "INI::parseBitString32",
+   "used_by": [
+    [
+     "myFieldParse",
+     "Shadow"
+    ]
+   ]
+  },
+  "0x9e4f98": {
+   "names": [
+    "SHELL",
+    "GAME"
+   ],
+   "parser": "INI::parseBitString32",
+   "used_by": [
+    [
+     "(unassigned)",
+     "UseableIn"
+    ]
+   ]
+  },
+  "0xa0a02c": {
+   "names": [
+    "SHADOW_DECAL",
+    "SHADOW_VOLUME",
+    "SHADOW_PROJECTION",
+    "SHADOW_DYNAMIC_PROJECTION",
+    "SHADOW_DIRECTIONAL_PROJECTION",
+    "SHADOW_ALPHA_DECAL",
+    "SHADOW_ADDITIVE_DECAL"
+   ],
+   "parser": "INI::parseBitString32",
+   "used_by": [
+    [
+     "(unassigned)",
+     "Style"
+    ]
+   ]
+  },
+  "0x9f529c": {
+   "names": [
+    "REGULAR",
+    "VETERAN",
+    "ELITE",
+    "HEROIC"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "(unassigned)",
+     "VeterancyLevel"
+    ],
+    [
+     "(unassigned)",
+     "StartingLevel"
+    ]
+   ]
+  },
+  "0x9f51b8": {
+   "names": [
+    "NONE",
+    "ONCE",
+    "ONCE_BACKWARDS",
+    "LOOP",
+    "LOOP_BACKWARDS",
+    "PING_PONG",
+    "PING_PONG_BACKWARDS"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "(unassigned)",
+     "AnimationMode"
+    ]
+   ]
+  },
+  "0xa06428": {
+   "names": [
+    "YES",
+    "STEALTHED",
+    "NO",
+    "NOTWHILEATTACKING",
+    "ATTACK_BUILDINGS"
+   ],
+   "parser": "INI::parseBitString32",
+   "used_by": [
+    [
+     "dataFieldParse",
+     "AutoAcquireEnemiesWhenIdle"
+    ]
+   ]
+  },
+  "0xa0e900": {
+   "names": [
+    "GARRISONED",
+    "HORDE",
+    "CONTINUOUS_FIRE_MEAN",
+    "CONTINUOUS_FIRE_FAST",
+    "NATIONALISM",
+    "PLAYER_UPGRADE",
+    "DRONE_SPOTTING",
+    "DEMORALIZED_OBSOLETE",
+    "ENTHUSIASTIC",
+    "VETERAN",
+    "ELITE",
+    "HERO",
+    "BATTLEPLAN_BOMBARDMENT",
+    "BATTLEPLAN_HOLDTHELINE",
+    "BATTLEPLAN_SEARCHANDDESTROY",
+    "SUBLIMINAL",
+    "SOLO_HUMAN_EASY",
+    "SOLO_HUMAN_NORMAL",
+    "SOLO_HUMAN_HARD",
+    "SOLO_AI_EASY",
+    "SOLO_AI_NORMAL",
+    "SOLO_AI_HARD",
+    "TARGET_FAERIE_FIRE",
+    "FANATICISM",
+    "FRENZY_ONE",
+    "FRENZY_TWO",
+    "FRENZY_THREE"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "dataFieldParse",
+     "BonusConditionType"
+    ]
+   ]
+  },
+  "0xa0d5f8": {
+   "names": [
+    "CREATE_AT_EDGE_NEAR_SOURCE",
+    "CREATE_AT_EDGE_FARTHEST_FROM_SOURCE",
+    "CREATE_AT_EDGE_NEAR_TARGET",
+    "CREATE_AT_EDGE_FARTHEST_FROM_TARGET"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "dataFieldParse",
+     "CreateLocation"
+    ]
+   ]
+  },
+  "0xa0ef84": {
+   "names": [
+    "CREATE_AT_EDGE_NEAR_SOURCE",
+    "CREATE_AT_EDGE_NEAR_TARGET",
+    "CREATE_AT_LOCATION",
+    "USE_OWNER_OBJECT",
+    "CREATE_ABOVE_LOCATION",
+    "CREATE_AT_EDGE_FARTHEST_FROM_TARGET"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "dataFieldParse",
+     "CreateLocation"
+    ]
+   ]
+  },
+  "0x9ee1c8": {
+   "names": [
+    "NONE",
+    "DESERT_1",
+    "DESERT_2",
+    "DESERT_3",
+    "EASTERN_EUROPE_1",
+    "EASTERN_EUROPE_2",
+    "EASTERN_EUROPE_3",
+    "SWISS_1",
+    "SWISS_2",
+    "SWISS_3",
+    "SNOW_1",
+    "SNOW_2",
+    "SNOW_3",
+    "DIRT",
+    "GRASS",
+    "TRANSITION",
+    "ROCK",
+    "SAND",
+    "CLIFF",
+    "WOOD",
+    "BLEND_EDGE",
+    "DESERT_LIVE",
+    "DESERT_DRY",
+    "SAND_ACCENT",
+    "BEACH_TROPICAL",
+    "BEACH_PARK",
+    "MOUNTAIN_RUGGED",
+    "GRASS_COBBLESTONE",
+    "GRASS_ACCENT",
+    "RESIDENTIAL",
+    "SNOW_RUGGED",
+    "SNOW_FLAT",
+    "FIELD",
+    "ASPHALT",
+    "CONCRETE",
+    "CHINA",
+    "ROCK_ACCENT",
+    "URBAN"
+   ],
+   "parser": "INI::parseIndexList",
+   "used_by": [
+    [
+     "TerrainType::m_terrainTypeFieldParseTable",
+     "Class"
+    ]
+   ]
+  }
+ },
+ "all_name_pointer_tables": {
+  "0xa06934": [
+   "TOPPLED",
+   "FRONTCRUSHED",
+   "BACKCRUSHED",
+   "DAMAGED",
+   "REALLYDAMAGED",
+   "RUBBLE",
+   "SPECIAL_DAMAGED",
+   "NIGHT",
+   "SNOW",
+   "PARACHUTING",
+   "GARRISONED",
+   "ENEMYNEAR",
+   "WEAPONSET_VETERAN",
+   "WEAPONSET_ELITE",
+   "WEAPONSET_HERO",
+   "WEAPONSET_CRATEUPGRADE_ONE",
+   "WEAPONSET_CRATEUPGRADE_TWO",
+   "WEAPONSET_PLAYER_UPGRADE",
+   "DOOR_1_OPENING",
+   "DOOR_1_CLOSING",
+   "DOOR_1_WAITING_OPEN",
+   "DOOR_1_WAITING_TO_CLOSE",
+   "DOOR_2_OPENING",
+   "DOOR_2_CLOSING",
+   "DOOR_2_WAITING_OPEN",
+   "DOOR_2_WAITING_TO_CLOSE",
+   "DOOR_3_OPENING",
+   "DOOR_3_CLOSING",
+   "DOOR_3_WAITING_OPEN",
+   "DOOR_3_WAITING_TO_CLOSE",
+   "DOOR_4_OPENING",
+   "DOOR_4_CLOSING",
+   "DOOR_4_WAITING_OPEN",
+   "DOOR_4_WAITING_TO_CLOSE",
+   "ATTACKING",
+   "PREATTACK_A",
+   "FIRING_A",
+   "BETWEEN_FIRING_SHOTS_A",
+   "RELOADING_A",
+   "PREATTACK_B",
+   "FIRING_B",
+   "BETWEEN_FIRING_SHOTS_B",
+   "RELOADING_B",
+   "PREATTACK_C",
+   "FIRING_C",
+   "BETWEEN_FIRING_SHOTS_C",
+   "RELOADING_C",
+   "TURRET_ROTATE",
+   "POST_COLLAPSE",
+   "MOVING",
+   "DYING",
+   "AWAITING_CONSTRUCTION",
+   "PARTIALLY_CONSTRUCTED",
+   "ACTIVELY_BEING_CONSTRUCTED",
+   "PRONE",
+   "FREEFALL",
+   "ACTIVELY_CONSTRUCTING",
+   "CONSTRUCTION_COMPLETE",
+   "RADAR_EXTENDING",
+   "RADAR_UPGRADED",
+   "PANICKING",
+   "AFLAME",
+   "SMOLDERING",
+   "BURNED",
+   "DOCKING",
+   "DOCKING_BEGINNING",
+   "DOCKING_ACTIVE",
+   "DOCKING_ENDING",
+   "CARRYING",
+   "FLOODED",
+   "LOADED",
+   "JETAFTERBURNER",
+   "JETEXHAUST",
+   "PACKING",
+   "UNPACKING",
+   "DEPLOYED",
+   "OVER_WATER",
+   "POWER_PLANT_UPGRADED",
+   "CLIMBING",
+   "SOLD",
+   "RAPPELLING",
+   "ARMED",
+   "POWER_PLANT_UPGRADING",
+   "SPECIAL_CHEERING",
+   "CONTINUOUS_FIRE_SLOW",
+   "CONTINUOUS_FIRE_MEAN",
+   "CONTINUOUS_FIRE_FAST",
+   "RAISING_FLAG",
+   "CAPTURED",
+   "EXPLODED_FLAILING",
+   "EXPLODED_BOUNCING",
+   "SPLATTED",
+   "USING_WEAPON_A",
+   "USING_WEAPON_B",
+   "USING_WEAPON_C",
+   "PREORDER",
+   "CENTER_TO_LEFT",
+   "LEFT_TO_CENTER",
+   "CENTER_TO_RIGHT",
+   "RIGHT_TO_CENTER",
+   "RIDER1",
+   "RIDER2",
+   "RIDER3",
+   "RIDER4",
+   "RIDER5",
+   "RIDER6",
+   "RIDER7",
+   "RIDER8",
+   "STUNNED_FLAILING",
+   "STUNNED",
+   "SECOND_LIFE",
+   "JAMMED",
+   "ARMORSET_CRATEUPGRADE_ONE",
+   "ARMORSET_CRATEUPGRADE_TWO",
+   "USER_1",
+   "USER_2",
+   "DISGUISED"
+  ],
+  "0x9e3c4c": [
+   "OBSTACLE",
+   "SELECTABLE",
+   "IMMOBILE",
+   "CAN_ATTACK",
+   "STICK_TO_TERRAIN_SLOPE",
+   "CAN_CAST_REFLECTIONS",
+   "SHRUBBERY",
+   "STRUCTURE",
+   "INFANTRY",
+   "VEHICLE",
+   "AIRCRAFT",
+   "HUGE_VEHICLE",
+   "DOZER",
+   "HARVESTER",
+   "COMMANDCENTER",
+   "LINEBUILD",
+   "SALVAGER",
+   "WEAPON_SALVAGER",
+   "TRANSPORT",
+   "BRIDGE",
+   "LANDMARK_BRIDGE",
+   "BRIDGE_TOWER",
+   "PROJECTILE",
+   "PRELOAD",
+   "NO_GARRISON",
+   "WAVEGUIDE",
+   "WAVE_EFFECT",
+   "NO_COLLIDE",
+   "REPAIR_PAD",
+   "HEAL_PAD",
+   "STEALTH_GARRISON",
+   "CASH_GENERATOR",
+   "DRAWABLE_ONLY",
+   "MP_COUNT_FOR_VICTORY",
+   "REBUILD_HOLE",
+   "SCORE",
+   "SCORE_CREATE",
+   "SCORE_DESTROY",
+   "NO_HEAL_ICON",
+   "CAN_RAPPEL",
+   "PARACHUTABLE",
+   "CAN_BE_REPULSED",
+   "MOB_NEXUS",
+   "IGNORED_IN_GUI",
+   "CRATE",
+   "CAPTURABLE",
+   "CLEARED_BY_BUILD",
+   "SMALL_MISSILE",
+   "ALWAYS_VISIBLE",
+   "UNATTACKABLE",
+   "MINE",
+   "CLEANUP_HAZARD",
+   "PORTABLE_STRUCTURE",
+   "ALWAYS_SELECTABLE",
+   "ATTACK_NEEDS_LINE_OF_SIGHT",
+   "WALK_ON_TOP_OF_WALL",
+   "DEFENSIVE_WALL",
+   "FS_POWER",
+   "FS_FACTORY",
+   "FS_BASE_DEFENSE",
+   "FS_TECHNOLOGY",
+   "AIRCRAFT_PATH_AROUND",
+   "LOW_OVERLAPPABLE",
+   "FORCEATTACKABLE",
+   "AUTO_RALLYPOINT",
+   "TECH_BUILDING",
+   "POWERED",
+   "PRODUCED_AT_HELIPAD",
+   "DRONE",
+   "CAN_SEE_THROUGH_STRUCTURE",
+   "BALLISTIC_MISSILE",
+   "CLICK_THROUGH",
+   "SUPPLY_SOURCE_ON_PREVIEW",
+   "PARACHUTE",
+   "GARRISONABLE_UNTIL_DESTROYED",
+   "BOAT",
+   "IMMUNE_TO_CAPTURE",
+   "HULK",
+   "SHOW_PORTRAIT_WHEN_CONTROLLED",
+   "SPAWNS_ARE_THE_WEAPONS",
+   "CANNOT_BUILD_NEAR_SUPPLIES",
+   "SUPPLY_SOURCE",
+   "REVEAL_TO_ALL",
+   "DISGUISER",
+   "INERT",
+   "HERO",
+   "IGNORES_SELECT_ALL",
+   "DONT_AUTO_CRUSH_INFANTRY",
+   "CLIFF_JUMPER",
+   "FS_SUPPLY_DROPZONE",
+   "FS_SUPERWEAPON",
+   "FS_BLACK_MARKET",
+   "FS_SUPPLY_CENTER",
+   "FS_STRATEGY_CENTER",
+   "MONEY_HACKER",
+   "ARMOR_SALVAGER",
+   "REVEALS_ENEMY_PATHS",
+   "BOOBY_TRAP",
+   "FS_FAKE",
+   "FS_INTERNET_CENTER",
+   "BLAST_CRATER",
+   "PROP",
+   "OPTIMIZED_TREE",
+   "FS_ADVANCED_TECH",
+   "FS_BARRACKS",
+   "FS_WARFACTORY",
+   "FS_AIRFIELD",
+   "AIRCRAFT_CARRIER",
+   "NO_SELECT",
+   "REJECT_UNMANNED",
+   "CANNOT_RETALIATE",
+   "TECH_BASE_DEFENSE",
+   "EMP_HARDENED",
+   "DEMOTRAP",
+   "CONSERVATIVE_BUILDING",
+   "IGNORE_DOCKING_BONES"
+  ],
+  "0x9e6658": [
+   "SPECIAL_INVALID",
+   "SPECIAL_DAISY_CUTTER",
+   "SPECIAL_PARADROP_AMERICA",
+   "SPECIAL_CARPET_BOMB",
+   "SPECIAL_CLUSTER_MINES",
+   "SPECIAL_EMP_PULSE",
+   "SPECIAL_NAPALM_STRIKE",
+   "SPECIAL_CASH_HACK",
+   "SPECIAL_NEUTRON_MISSILE",
+   "SPECIAL_SPY_SATELLITE",
+   "SPECIAL_DEFECTOR",
+   "SPECIAL_TERROR_CELL",
+   "SPECIAL_AMBUSH",
+   "SPECIAL_BLACK_MARKET_NUKE",
+   "SPECIAL_ANTHRAX_BOMB",
+   "SPECIAL_SCUD_STORM",
+   "SPECIAL_DEMORALIZE_OBSOLETE",
+   "SPECIAL_CRATE_DROP",
+   "SPECIAL_A10_THUNDERBOLT_STRIKE",
+   "SPECIAL_DETONATE_DIRTY_NUKE",
+   "SPECIAL_ARTILLERY_BARRAGE",
+   "SPECIAL_MISSILE_DEFENDER_LASER_GUIDED_MISSILES",
+   "SPECIAL_REMOTE_CHARGES",
+   "SPECIAL_TIMED_CHARGES",
+   "SPECIAL_HELIX_NAPALM_BOMB",
+   "SPECIAL_HACKER_DISABLE_BUILDING",
+   "SPECIAL_TANKHUNTER_TNT_ATTACK",
+   "SPECIAL_BLACKLOTUS_CAPTURE_BUILDING",
+   "SPECIAL_BLACKLOTUS_DISABLE_VEHICLE_HACK",
+   "SPECIAL_BLACKLOTUS_STEAL_CASH_HACK",
+   "SPECIAL_INFANTRY_CAPTURE_BUILDING",
+   "SPECIAL_RADAR_VAN_SCAN",
+   "SPECIAL_SPY_DRONE",
+   "SPECIAL_DISGUISE_AS_VEHICLE",
+   "SPECIAL_BOOBY_TRAP",
+   "SPECIAL_REPAIR_VEHICLES",
+   "SPECIAL_PARTICLE_UPLINK_CANNON",
+   "SPECIAL_CASH_BOUNTY",
+   "SPECIAL_CHANGE_BATTLE_PLANS",
+   "SPECIAL_CIA_INTELLIGENCE",
+   "SPECIAL_CLEANUP_AREA",
+   "SPECIAL_LAUNCH_BAIKONUR_ROCKET",
+   "SPECIAL_SPECTRE_GUNSHIP",
+   "SPECIAL_GPS_SCRAMBLER",
+   "SPECIAL_FRENZY",
+   "SPECIAL_SNEAK_ATTACK",
+   "SPECIAL_CHINA_CARPET_BOMB",
+   "EARLY_SPECIAL_CHINA_CARPET_BOMB",
+   "SPECIAL_LEAFLET_DROP",
+   "EARLY_SPECIAL_LEAFLET_DROP",
+   "EARLY_SPECIAL_FRENZY",
+   "SPECIAL_COMMUNICATIONS_DOWNLOAD",
+   "EARLY_SPECIAL_REPAIR_VEHICLES",
+   "SPECIAL_TANK_PARADROP",
+   "SUPW_SPECIAL_PARTICLE_UPLINK_CANNON",
+   "AIRF_SPECIAL_DAISY_CUTTER",
+   "NUKE_SPECIAL_CLUSTER_MINES",
+   "NUKE_SPECIAL_NEUTRON_MISSILE",
+   "AIRF_SPECIAL_A10_THUNDERBOLT_STRIKE",
+   "AIRF_SPECIAL_SPECTRE_GUNSHIP",
+   "INFA_SPECIAL_PARADROP_AMERICA",
+   "SLTH_SPECIAL_GPS_SCRAMBLER",
+   "AIRF_SPECIAL_CARPET_BOMB",
+   "SUPR_SPECIAL_CRUISE_MISSILE",
+   "LAZR_SPECIAL_PARTICLE_UPLINK_CANNON",
+   "SUPW_SPECIAL_NEUTRON_MISSILE",
+   "SPECIAL_BATTLESHIP_BOMBARDMENT"
+  ],
+  "0x9f4298": [
+   "LOWPOWER",
+   "INSUFFICIENTFUNDS",
+   "SUPERWEAPONDETECTED_OWN_PARTICLECANNON",
+   "SUPERWEAPONDETECTED_OWN_NUKE",
+   "SUPERWEAPONDETECTED_OWN_SCUDSTORM",
+   "SUPERWEAPONDETECTED_ALLY_PARTICLECANNON",
+   "SUPERWEAPONDETECTED_ALLY_NUKE",
+   "SUPERWEAPONDETECTED_ALLY_SCUDSTORM",
+   "SUPERWEAPONDETECTED_ENEMY_PARTICLECANNON",
+   "SUPERWEAPONDETECTED_ENEMY_NUKE",
+   "SUPERWEAPONDETECTED_ENEMY_SCUDSTORM",
+   "SUPERWEAPONLAUNCHED_OWN_PARTICLECANNON",
+   "SUPERWEAPONLAUNCHED_OWN_NUKE",
+   "SUPERWEAPONLAUNCHED_OWN_SCUDSTORM",
+   "SUPERWEAPONLAUNCHED_ALLY_PARTICLECANNON",
+   "SUPERWEAPONLAUNCHED_ALLY_NUKE",
+   "SUPERWEAPONLAUNCHED_ALLY_SCUDSTORM",
+   "SUPERWEAPONLAUNCHED_ENEMY_PARTICLECANNON",
+   "SUPERWEAPONLAUNCHED_ENEMY_NUKE",
+   "SUPERWEAPONLAUNCHED_ENEMY_SCUDSTORM",
+   "SUPERWEAPONREADY_OWN_PARTICLECANNON",
+   "SUPERWEAPONREADY_OWN_NUKE",
+   "SUPERWEAPONREADY_OWN_SCUDSTORM",
+   "SUPERWEAPONREADY_ALLY_PARTICLECANNON",
+   "SUPERWEAPONREADY_ALLY_NUKE",
+   "SUPERWEAPONREADY_ALLY_SCUDSTORM",
+   "SUPERWEAPONREADY_ENEMY_PARTICLECANNON",
+   "SUPERWEAPONREADY_ENEMY_NUKE",
+   "SUPERWEAPONREADY_ENEMY_SCUDSTORM",
+   "BUILDINGLOST",
+   "BASEUNDERATTACK",
+   "ALLYUNDERATTACK",
+   "BEACONDETECTED",
+   "ENEMYBLACKLOTUSDETECTED",
+   "ENEMYJARMENKELLDETECTED",
+   "ENEMYCOLONELBURTONDETECTED",
+   "OWNBLACKLOTUSDETECTED",
+   "OWNJARMENKELLDETECTED",
+   "OWNCOLONELBURTONDETECTED",
+   "UNITLOST",
+   "GENERALLEVELUP",
+   "VEHICLESTOLEN",
+   "BUILDINGSTOLEN",
+   "CASHSTOLEN",
+   "UPGRADECOMPLETE",
+   "BUILDINGBEINGSTOLEN",
+   "BUILDINGSABOTAGED",
+   "SUPERWEAPONLAUNCHED_OWN_GPS_SCRAMBLER",
+   "SUPERWEAPONLAUNCHED_ALLY_GPS_SCRAMBLER",
+   "SUPERWEAPONLAUNCHED_ENEMY_GPS_SCRAMBLER",
+   "SUPERWEAPONLAUNCHED_OWN_SNEAK_ATTACK",
+   "SUPERWEAPONLAUNCHED_ALLY_SNEAK_ATTACK",
+   "SUPERWEAPONLAUNCHED_ENEMY_SNEAK_ATTACK",
+   "EVA_INVALID"
+  ],
+  "0xa022e8": [
+   "NONE",
+   "DESTROYED",
+   "CAN_ATTACK",
+   "UNDER_CONSTRUCTION",
+   "UNSELECTABLE",
+   "NO_COLLISIONS",
+   "NO_ATTACK",
+   "AIRBORNE_TARGET",
+   "PARACHUTING",
+   "REPULSOR",
+   "HIJACKED",
+   "AFLAME",
+   "BURNED",
+   "WET",
+   "IS_FIRING_WEAPON",
+   "IS_BRAKING",
+   "STEALTHED",
+   "DETECTED",
+   "CAN_STEALTH",
+   "SOLD",
+   "UNDERGOING_REPAIR",
+   "RECONSTRUCTING",
+   "MASKED",
+   "IS_ATTACKING",
+   "USING_ABILITY",
+   "IS_AIMING_WEAPON",
+   "NO_ATTACK_FROM_AI",
+   "IGNORING_STEALTH",
+   "IS_CARBOMB",
+   "DECK_HEIGHT_OFFSET",
+   "STATUS_RIDER1",
+   "STATUS_RIDER2",
+   "STATUS_RIDER3",
+   "STATUS_RIDER4",
+   "STATUS_RIDER5",
+   "STATUS_RIDER6",
+   "STATUS_RIDER7",
+   "STATUS_RIDER8",
+   "FAERIE_FIRE",
+   "KILLING_SELF",
+   "REASSIGN_PARKING",
+   "BOOBY_TRAPPED",
+   "IMMOBILE",
+   "DISGUISED",
+   "DEPLOYED"
+  ],
+  "0x9e3890": [
+   "EXPLOSION",
+   "CRUSH",
+   "ARMOR_PIERCING",
+   "SMALL_ARMS",
+   "GATTLING",
+   "RADIATION",
+   "FLAME",
+   "LASER",
+   "SNIPER",
+   "POISON",
+   "HEALING",
+   "UNRESISTABLE",
+   "WATER",
+   "DEPLOY",
+   "SURRENDER",
+   "HACK",
+   "KILL_PILOT",
+   "PENALTY",
+   "FALLING",
+   "MELEE",
+   "DISARM",
+   "HAZARD_CLEANUP",
+   "PARTICLE_BEAM",
+   "TOPPLING",
+   "INFANTRY_MISSILE",
+   "AURORA_BOMB",
+   "LAND_MINE",
+   "JET_MISSILES",
+   "STEALTHJET_MISSILES",
+   "MOLOTOV_COCKTAIL",
+   "COMANCHE_VULCAN",
+   "SUBDUAL_MISSILE",
+   "SUBDUAL_VEHICLE",
+   "SUBDUAL_BUILDING",
+   "SUBDUAL_UNRESISTABLE",
+   "MICROWAVE",
+   "KILL_GARRISONED",
+   "STATUS"
+  ],
+  "0x9ee1c8": [
+   "NONE",
+   "DESERT_1",
+   "DESERT_2",
+   "DESERT_3",
+   "EASTERN_EUROPE_1",
+   "EASTERN_EUROPE_2",
+   "EASTERN_EUROPE_3",
+   "SWISS_1",
+   "SWISS_2",
+   "SWISS_3",
+   "SNOW_1",
+   "SNOW_2",
+   "SNOW_3",
+   "DIRT",
+   "GRASS",
+   "TRANSITION",
+   "ROCK",
+   "SAND",
+   "CLIFF",
+   "WOOD",
+   "BLEND_EDGE",
+   "DESERT_LIVE",
+   "DESERT_DRY",
+   "SAND_ACCENT",
+   "BEACH_TROPICAL",
+   "BEACH_PARK",
+   "MOUNTAIN_RUGGED",
+   "GRASS_COBBLESTONE",
+   "GRASS_ACCENT",
+   "RESIDENTIAL",
+   "SNOW_RUGGED",
+   "SNOW_FLAT",
+   "FIELD",
+   "ASPHALT",
+   "CONCRETE",
+   "CHINA",
+   "ROCK_ACCENT",
+   "URBAN"
+  ],
+  "0x9e1624": [
+   "NONE",
+   "DOZER_CONSTRUCT",
+   "DOZER_CONSTRUCT_CANCEL",
+   "UNIT_BUILD",
+   "CANCEL_UNIT_BUILD",
+   "PLAYER_UPGRADE",
+   "OBJECT_UPGRADE",
+   "CANCEL_UPGRADE",
+   "ATTACK_MOVE",
+   "GUARD",
+   "GUARD_WITHOUT_PURSUIT",
+   "GUARD_FLYING_UNITS_ONLY",
+   "STOP",
+   "WAYPOINTS",
+   "EXIT_CONTAINER",
+   "EVACUATE",
+   "EXECUTE_RAILED_TRANSPORT",
+   "BEACON_DELETE",
+   "SET_RALLY_POINT",
+   "SELL",
+   "FIRE_WEAPON",
+   "SPECIAL_POWER",
+   "PURCHASE_SCIENCE",
+   "HACK_INTERNET",
+   "TOGGLE_OVERCHARGE",
+   "COMBATDROP",
+   "SWITCH_WEAPON",
+   "HIJACK_VEHICLE",
+   "CONVERT_TO_CARBOMB",
+   "SABOTAGE_BUILDING",
+   "PLACE_BEACON",
+   "SPECIAL_POWER_FROM_SHORTCUT",
+   "SPECIAL_POWER_CONSTRUCT",
+   "SPECIAL_POWER_CONSTRUCT_FROM_SHORTCUT",
+   "SELECT_ALL_UNITS_OF_TYPE"
+  ],
+  "0x9e16b4": [
+   "NONE",
+   "ATTACK_DAMAGE_AREA",
+   "ATTACK_SCATTER_AREA",
+   "ATTACK_CONTINUE_AREA",
+   "GUARD_AREA",
+   "EMERGENCY_REPAIR",
+   "FRIENDLY_SPECIALPOWER",
+   "OFFENSIVE_SPECIALPOWER",
+   "SUPERWEAPON_SCATTER_AREA",
+   "PARTICLECANNON",
+   "A10STRIKE",
+   "CARPETBOMB",
+   "DAISYCUTTER",
+   "PARADROP",
+   "SPYSATELLITE",
+   "SPECTREGUNSHIP",
+   "HELIX_NAPALM_BOMB",
+   "NUCLEARMISSILE",
+   "EMPPULSE",
+   "ARTILLERYBARRAGE",
+   "NAPALMSTRIKE",
+   "CLUSTERMINES",
+   "SCUDSTORM",
+   "ANTHRAXBOMB",
+   "AMBUSH",
+   "RADAR",
+   "SPYDRONE",
+   "FRENZY",
+   "CLEARMINES",
+   "AMBULANCE"
+  ],
+  "0x9e7e78": [
+   "GARRISONED",
+   "HORDE",
+   "CONTINUOUS_FIRE_MEAN",
+   "CONTINUOUS_FIRE_FAST",
+   "NATIONALISM",
+   "PLAYER_UPGRADE",
+   "DRONE_SPOTTING",
+   "DEMORALIZED_OBSOLETE",
+   "ENTHUSIASTIC",
+   "VETERAN",
+   "ELITE",
+   "HERO",
+   "BATTLEPLAN_BOMBARDMENT",
+   "BATTLEPLAN_HOLDTHELINE",
+   "BATTLEPLAN_SEARCHANDDESTROY",
+   "SUBLIMINAL",
+   "SOLO_HUMAN_EASY",
+   "SOLO_HUMAN_NORMAL",
+   "SOLO_HUMAN_HARD",
+   "SOLO_AI_EASY",
+   "SOLO_AI_NORMAL",
+   "SOLO_AI_HARD",
+   "TARGET_FAERIE_FIRE",
+   "FANATICISM",
+   "FRENZY_ONE",
+   "FRENZY_TWO",
+   "FRENZY_THREE"
+  ],
+  "0xa0e900": [
+   "GARRISONED",
+   "HORDE",
+   "CONTINUOUS_FIRE_MEAN",
+   "CONTINUOUS_FIRE_FAST",
+   "NATIONALISM",
+   "PLAYER_UPGRADE",
+   "DRONE_SPOTTING",
+   "DEMORALIZED_OBSOLETE",
+   "ENTHUSIASTIC",
+   "VETERAN",
+   "ELITE",
+   "HERO",
+   "BATTLEPLAN_BOMBARDMENT",
+   "BATTLEPLAN_HOLDTHELINE",
+   "BATTLEPLAN_SEARCHANDDESTROY",
+   "SUBLIMINAL",
+   "SOLO_HUMAN_EASY",
+   "SOLO_HUMAN_NORMAL",
+   "SOLO_HUMAN_HARD",
+   "SOLO_AI_EASY",
+   "SOLO_AI_NORMAL",
+   "SOLO_AI_HARD",
+   "TARGET_FAERIE_FIRE",
+   "FANATICISM",
+   "FRENZY_ONE",
+   "FRENZY_TWO",
+   "FRENZY_THREE"
+  ],
+  "0xa155c8": [
+   "ACTIVE",
+   "TOGGLE",
+   "DRAGABLE",
+   "ENABLED",
+   "HIDDEN",
+   "ABOVE",
+   "BELOW",
+   "IMAGE",
+   "TABSTOP",
+   "NOINPUT",
+   "NOFOCUS",
+   "DESTROYED",
+   "BORDER",
+   "SMOOTH_TEXT",
+   "ONE_LINE",
+   "NO_FLUSH",
+   "SEE_THRU",
+   "RIGHT_CLICK",
+   "WRAP_CENTERED",
+   "CHECK_LIKE",
+   "HOTKEY_TEXT",
+   "USE_OVERLAY_STATES",
+   "NOT_READY",
+   "FLASHING",
+   "ALWAYS_COLOR",
+   "ON_MOUSE_DOWN"
+  ],
+  "0x9d3e94": [
+   "NORMAL",
+   "NONE",
+   "CRUSHED",
+   "BURNED",
+   "EXPLODED",
+   "POISONED",
+   "TOPPLED",
+   "FLOODED",
+   "SUICIDED",
+   "LASERED",
+   "DETONATED",
+   "SPLATTED",
+   "POISONED_BETA",
+   "EXTRA_2",
+   "EXTRA_3",
+   "EXTRA_4",
+   "EXTRA_5",
+   "EXTRA_6",
+   "EXTRA_7",
+   "EXTRA_8",
+   "POISONED_GAMMA"
+  ],
+  "0x9e7db8": [
+   "NORMAL",
+   "NONE",
+   "CRUSHED",
+   "BURNED",
+   "EXPLODED",
+   "POISONED",
+   "TOPPLED",
+   "FLOODED",
+   "SUICIDED",
+   "LASERED",
+   "DETONATED",
+   "SPLATTED",
+   "POISONED_BETA",
+   "EXTRA_2",
+   "EXTRA_3",
+   "EXTRA_4",
+   "EXTRA_5",
+   "EXTRA_6",
+   "EXTRA_7",
+   "EXTRA_8",
+   "POISONED_GAMMA"
+  ],
+  "0xa0d254": [
+   "NORMAL",
+   "NONE",
+   "CRUSHED",
+   "BURNED",
+   "EXPLODED",
+   "POISONED",
+   "TOPPLED",
+   "FLOODED",
+   "SUICIDED",
+   "LASERED",
+   "DETONATED",
+   "SPLATTED",
+   "POISONED_BETA",
+   "EXTRA_2",
+   "EXTRA_3",
+   "EXTRA_4",
+   "EXTRA_5",
+   "EXTRA_6",
+   "EXTRA_7",
+   "EXTRA_8",
+   "POISONED_GAMMA"
+  ],
+  "0xa0d468": [
+   "NORMAL",
+   "NONE",
+   "CRUSHED",
+   "BURNED",
+   "EXPLODED",
+   "POISONED",
+   "TOPPLED",
+   "FLOODED",
+   "SUICIDED",
+   "LASERED",
+   "DETONATED",
+   "SPLATTED",
+   "POISONED_BETA",
+   "EXTRA_2",
+   "EXTRA_3",
+   "EXTRA_4",
+   "EXTRA_5",
+   "EXTRA_6",
+   "EXTRA_7",
+   "EXTRA_8",
+   "POISONED_GAMMA"
+  ],
+  "0xa0d580": [
+   "NORMAL",
+   "NONE",
+   "CRUSHED",
+   "BURNED",
+   "EXPLODED",
+   "POISONED",
+   "TOPPLED",
+   "FLOODED",
+   "SUICIDED",
+   "LASERED",
+   "DETONATED",
+   "SPLATTED",
+   "POISONED_BETA",
+   "EXTRA_2",
+   "EXTRA_3",
+   "EXTRA_4",
+   "EXTRA_5",
+   "EXTRA_6",
+   "EXTRA_7",
+   "EXTRA_8",
+   "POISONED_GAMMA"
+  ],
+  "0xa08590": [
+   "VETERAN",
+   "ELITE",
+   "HERO",
+   "PLAYER_UPGRADE",
+   "CRATEUPGRADE_ONE",
+   "CRATEUPGRADE_TWO",
+   "VEHICLE_HIJACK",
+   "CARBOMB",
+   "MINE_CLEARING_DETAIL",
+   "WEAPON_RIDER1",
+   "WEAPON_RIDER2",
+   "WEAPON_RIDER3",
+   "WEAPON_RIDER4",
+   "WEAPON_RIDER5",
+   "WEAPON_RIDER6",
+   "WEAPON_RIDER7",
+   "WEAPON_RIDER8"
+  ],
+  "0x9e3104": [
+   "XX",
+   "V2",
+   "V3",
+   "V4",
+   "V5",
+   "TNT",
+   "TNT2",
+   "GF2",
+   "R100",
+   "PS11",
+   "GF3",
+   "GF4",
+   "PS14",
+   "R200",
+   "PS20",
+   "R300"
+  ],
+  "0xa15634": [
+   "PUSHBUTTON",
+   "RADIOBUTTON",
+   "CHECKBOX",
+   "VERTSLIDER",
+   "HORZSLIDER",
+   "SCROLLLISTBOX",
+   "ENTRYFIELD",
+   "STATICTEXT",
+   "PROGRESSBAR",
+   "USER",
+   "MOUSETRACK",
+   "ANIMATED",
+   "TABSTOP",
+   "TABCONTROL",
+   "TABPANE",
+   "COMBOBOX"
+  ],
+  "0x9d473c": [
+   "NONE",
+   "WEAPON_EXPLOSION",
+   "SCORCHMARK",
+   "DUST_TRAIL",
+   "BUILDUP",
+   "DEBRIS_TRAIL",
+   "UNIT_DAMAGE_FX",
+   "DEATH_EXPLOSION",
+   "SEMI_CONSTANT",
+   "CONSTANT",
+   "WEAPON_TRAIL",
+   "AREA_EFFECT",
+   "CRITICAL",
+   "ALWAYS_RENDER"
+  ],
+  "0x9e15d0": [
+   "ALLOW_SHRUBBERY_TARGET",
+   "NEED_TARGET_POS",
+   "NEED_UPGRADE",
+   "NEED_SPECIAL_POWER_SCIENCE",
+   "OK_FOR_MULTI_SELECT",
+   "CONTEXTMODE_COMMAND",
+   "CHECK_LIKE",
+   "ALLOW_MINE_TARGET",
+   "ATTACK_OBJECTS_POSITION",
+   "OPTION_ONE",
+   "OPTION_TWO",
+   "OPTION_THREE",
+   "NOT_QUEUEABLE",
+   "SINGLE_USE_COMMAND"
+  ],
+  "0x9e3080": [
+   "NONE",
+   "WEAPON_EXPLOSION",
+   "SCORCHMARK",
+   "DUST_TRAIL",
+   "BUILDUP",
+   "DEBRIS_TRAIL",
+   "UNIT_DAMAGE_FX",
+   "DEATH_EXPLOSION",
+   "SEMI_CONSTANT",
+   "CONSTANT",
+   "WEAPON_TRAIL",
+   "AREA_EFFECT",
+   "CRITICAL",
+   "ALWAYS_RENDER"
+  ],
+  "0x9e8b2c": [
+   "NONE",
+   "WEAPON_EXPLOSION",
+   "SCORCHMARK",
+   "DUST_TRAIL",
+   "BUILDUP",
+   "DEBRIS_TRAIL",
+   "UNIT_DAMAGE_FX",
+   "DEATH_EXPLOSION",
+   "SEMI_CONSTANT",
+   "CONSTANT",
+   "WEAPON_TRAIL",
+   "AREA_EFFECT",
+   "CRITICAL",
+   "ALWAYS_RENDER"
+  ],
+  "0xa03d1c": [
+   "NONE",
+   "STRUCTURE",
+   "INFANTRY",
+   "VEHICLE",
+   "SHRUBBERY",
+   "MISC_MAN_MADE",
+   "MISC_NATURAL",
+   "DEBRIS",
+   "SYSTEM",
+   "AUDIO",
+   "TEST",
+   "FOR_REVIEW",
+   "ROAD",
+   "WAYPOINT"
+  ],
+  "0x9e3b0c": [
+   "DEFAULT",
+   "DISABLED_HACKED",
+   "DISABLED_EMP",
+   "DISABLED_HELD",
+   "DISABLED_PARALYZED",
+   "DISABLED_UNMANNED",
+   "DISABLED_UNDERPOWERED",
+   "DISABLED_FREEFALL",
+   "DISABLED_AWESTRUCK",
+   "DISABLED_BRAINWASHED",
+   "DISABLED_SUBDUED",
+   "DISABLED_SCRIPT_DISABLED",
+   "DISABLED_SCRIPT_UNDERPOWERED"
+  ],
+  "0x9e4624": [
+   "CONSTANT",
+   "UNIFORM",
+   "GAUSSIAN",
+   "TRIANGULAR",
+   "LOW_BIAS",
+   "HIGH_BIAS",
+   "CONSTANT",
+   "UNIFORM",
+   "GAUSSIAN",
+   "TRIANGULAR",
+   "LOW_BIAS",
+   "HIGH_BIAS"
+  ],
+  "0x9d3c54": [
+   "NONE",
+   "MIN",
+   "STRETCH_NO_CLOUDS",
+   "HALF_CLOUDS",
+   "NO_CLOUDS",
+   "STRETCH_CLOUDS",
+   "NO_WATER",
+   "MAX",
+   "AUTOMATIC",
+   "DISABLE"
+  ],
+  "0xa1dae8": [
+   "RANDOMSTART",
+   "START_FRAME_FIRST",
+   "START_FRAME_LAST",
+   "ADJUST_HEIGHT_BY_CONSTRUCTION_PERCENT",
+   "PRISTINE_BONE_POS_IN_FINAL_FRAME",
+   "MAINTAIN_FRAME_ACROSS_STATES",
+   "RESTART_ANIM_WHEN_COMPLETE",
+   "MAINTAIN_FRAME_ACROSS_STATES2",
+   "MAINTAIN_FRAME_ACROSS_STATES3",
+   "MAINTAIN_FRAME_ACROSS_STATES4"
+  ],
+  "0x9e10d0": [
+   "UI",
+   "WORLD",
+   "SHROUDED",
+   "GLOBAL",
+   "VOICE",
+   "PLAYER",
+   "ALLIES",
+   "ENEMIES",
+   "EVERYONE"
+  ],
+  "0x9e74e8": [
+   "TWO_LEGS",
+   "FOUR_WHEELS",
+   "TREADS",
+   "HOVER",
+   "THRUST",
+   "WINGS",
+   "CLIMBER",
+   "OTHER",
+   "MOTORCYCLE"
+  ],
+  "0x9e77a4": [
+   "LIKE_EXISTING",
+   "ON_GROUND_ALIGNED",
+   "SEND_IT_FLYING",
+   "SEND_IT_UP",
+   "SEND_IT_OUT",
+   "RANDOM_FORCE",
+   "FLOATING",
+   "INHERIT_VELOCITY",
+   "WHIRLING"
+  ],
+  "0x9e7e50": [
+   "ALLIES",
+   "ENEMIES",
+   "STRUCTURES",
+   "SHRUBBERY",
+   "PROJECTILES",
+   "WALLS",
+   "SMALL_MISSILES",
+   "BALLISTIC_MISSILES",
+   "CONTROLLED_STRUCTURES"
+  ],
+  "0xa06788": [
+   "ATTACKING",
+   "MOVING",
+   "USING_ABILITY",
+   "FIRING_PRIMARY",
+   "FIRING_SECONDARY",
+   "FIRING_TERTIARY",
+   "NO_BLACK_MARKET",
+   "TAKING_DAMAGE",
+   "RIDERS_ATTACKING"
+  ],
+  "0xa0e0d8": [
+   "ATTACKING",
+   "MOVING",
+   "USING_ABILITY",
+   "FIRING_PRIMARY",
+   "FIRING_SECONDARY",
+   "FIRING_TERTIARY",
+   "NO_BLACK_MARKET",
+   "TAKING_DAMAGE",
+   "RIDERS_ATTACKING"
+  ],
+  "0x9e7510": [
+   "NO_Z_MOTIVE_FORCE",
+   "SEA_LEVEL",
+   "SURFACE_RELATIVE_HEIGHT",
+   "ABSOLUTE_HEIGHT",
+   "FIXED_SURFACE_RELATIVE_HEIGHT",
+   "FIXED_ABSOLUTE_HEIGHT",
+   "FIXED_RELATIVE_TO_GROUND_AND_BUILDINGS",
+   "RELATIVE_TO_HIGHEST_LAYER"
+  ],
+  "0xa06404": [
+   "SET_NORMAL",
+   "SET_NORMAL_UPGRADED",
+   "SET_FREEFALL",
+   "SET_WANDER",
+   "SET_PANIC",
+   "SET_TAXIING",
+   "SET_SUPERSONIC",
+   "SET_SLUGGISH"
+  ],
+  "0xa06b0c": [
+   "VETERAN",
+   "ELITE",
+   "HERO",
+   "PLAYER_UPGRADE",
+   "WEAK_VERSUS_BASEDEFENSES",
+   "SECOND_LIFE",
+   "CRATE_UPGRADE_ONE",
+   "CRATE_UPGRADE_TWO"
+  ],
+  "0xa0b418": [
+   "SET_NORMAL",
+   "SET_NORMAL_UPGRADED",
+   "SET_FREEFALL",
+   "SET_WANDER",
+   "SET_PANIC",
+   "SET_TAXIING",
+   "SET_SUPERSONIC",
+   "SET_SLUGGISH"
+  ],
+  "0xa0cb6c": [
+   "SET_NORMAL",
+   "SET_NORMAL_UPGRADED",
+   "SET_FREEFALL",
+   "SET_WANDER",
+   "SET_PANIC",
+   "SET_TAXIING",
+   "SET_SUPERSONIC",
+   "SET_SLUGGISH"
+  ]
+ }
+}
