@@ -1374,6 +1374,118 @@ packet requires the ZH archives (the van is ZH content). Scene
 placement degrades gracefully to whichever archives the picked
 folder actually contains.
 
+## Stage 4 — switchable simulation tick rate, 30/60 (slice 10)
+
+The logic rate is now a parameter: `Simulation(..., ticksPerSecond
+= 30)` by default — the retail rate, bit-identical behaviour — and
+60 runs a scenario the way the Generals Online 60 FPS patch runs
+retail (twice the logic steps, every per-step duration rescaled).
+This is the structural prerequisite for any future networked play
+at 60: lockstep needs every client on the same rate with the same
+rescaling, and now the kernel has exactly one place where rate
+enters.
+
+**The rule**: template durations stay stored in base ticks
+(30/s) in `Templates.kt`; the kernel converts each one with
+`rescaleTicks(base, rate) = ceil(base * rate / 30)` — the retail
+ceiling philosophy of `msecToTicks` — at exactly the point it is
+consumed: production queue items (player + factory), weapon
+delay/clip-reload cooldowns, supply load/unload dwells, and the
+pathfinding replan throttle. Per-second speeds (locomotor,
+projectile) needed no table changes: the existing remainder
+accumulators now divide by the sim's own rate, so average speed
+is exact at any rate. The AI's decision cadence is 0.5 s of game
+time at any rate (its constructor default rescales
+`DECISION_INTERVAL_TICKS`; an explicit interval still means sim
+ticks). Spatial quantities — damage, radii, ranges, costs — are
+never rescaled.
+
+**The one mechanism with no duration**: the separation pass pushes
+overlapping units fully apart per application — a geometric
+correction, not a time. Run every fine tick at 60 it silently
+doubled the correction speed per second, and the Tundra match ran
+**0.61×** the 30-rate seconds. Its cadence is therefore normalized
+(once per base-rate step; every tick at 30, every 2nd at 60),
+which is a no-op at the default rate and brought the 60-rate match
+to **1.05×**. What remains rate-coupled by construction is only
+sampling granularity: projectile interception tests a half-length
+segment per step at 60 (finer, if anything more accurate), and
+arrival checks quantize to ±1 fine tick.
+
+**Proof** (suite 656 → **712 checks**, `TickRateTests.kt`, all
+tick numbers derived by hand beforehand): conversion identity at
+30 / exact doubling at 60; movement halfway/arrival at identical
+seconds; fire ticks 1/31/61 @30 vs 1/61/121 @60; production spawn
+at tick 300 vs 600; first projectile damage at tick 15 vs 30
+(exactly 0.5 s of flight at both rates); supply round trip
+delivered at tick 433 @30 vs 865 @60 (2×433−1 — the one
+order-issuing tick does not double), same 4 boxes / 300 cash; a
+synthetic battle at 60 is digest-stable with 18 vs 18 shots and
+first death at tick 197 vs 393 over the same 20 s. On real data
+(`probe-src/TickRateProbe.kt`): the 30-rate Tundra match digest is
+unchanged — `4c1560ff…` (also re-asserted by SimProbe /
+ReplayRender / AudioProbe in `./build.sh`) — and at 60 the same
+match is deterministic across runs (digest `b42c9f3c…`), America
+still eliminates GLA, at tick 14087 = 234.8 s vs 223.8 s,
+produced 23/13 vs 22/13, deliveries 34/25 vs 33/18, deaths 30 vs
+31. Only rates 30 and 60 are acceptance-tested; other rates run
+through the same formulas (durations ceiling to the next fine
+tick) but carry no parity measurements yet.
+
+## Stage 4 — streaming BIG reader (slice 11)
+
+The phone verdict on slice 9's viewer was split: the Radar Van
+played, but building the Tundra scene ran out of memory — the loader
+held every archive's bytes at once (W3DZH 190 MB + W3D 185 MB +
+Textures 333 MB + TexturesZH 223 MB + terrain archives ≈ 1.1 GB
+before the first triangle existed). Slice 11 removes the bytes, not
+the scene:
+
+- **`zhe.big.BigSource`** — the unified archive surface (header
+  fields, `entries`, `find`/`contains`, `extract(entry)`,
+  `extract(name)`), with one shared name normalization.
+  `BigArchive` (in-memory) implements it unchanged; the render
+  stack (`TextureLibrary`, `TerrainTextureSet`, `SceneBuilder`
+  incl. `findModelBytes`) now programs against the interface, and
+  every existing constructor call with a `BigArchive` keeps working
+  (Kotlin's `List` covariance covers the archive lists).
+- **`zhe.big.StreamedBigArchive`** — a `RandomAccessFile` reader:
+  construction reads the 16-byte header + the index region only
+  (146 KB for W3DZH's 4,432 entries; under 1 MB for every retail
+  archive here), and each `extract` seeks and reads exactly one
+  entry's bytes. The index parse mirrors `BigArchive.parse`
+  field-for-field — same endianness quirk, same count guard, last
+  duplicate wins — and `extract` is synchronized around the shared
+  file cursor. It is `Closeable`; owners close what they open.
+- **Tests** (`StreamedBigTests.kt`, +232 checks, suite 944): full
+  index equality (names/offsets/sizes/order) and byte-exact sampled
+  extraction, streamed vs in-memory, on the fixture and on eight
+  real archives (W3DZH, INIZH, MapsZH, TexturesZH, TerrainZH,
+  Terrain, W3D, Textures), plus a `TextureLibrary` over a streamed
+  archive resolving `avcrusader.tga` pixel-identically.
+- **Scene proof** (`probe-src/StreamedSceneProbe.kt`, log
+  `out/streamed-scene-probe.txt`): the full Tundra build with every
+  archive streamed, under **`-Xmx192m`** — the census reproduces
+  the slice-7 layered reference exactly: **777 of 1000 objects
+  placed** (skips 164 roads + 59 model-less, nothing else),
+  **334,562 terrain triangles, 364,714 total**, atlas **168,100 /
+  168,100 texel cells (100.0%)**. Post-GC live set after the build:
+  **104 MB** (checkpoints: 7 MB after the map parse, 82 MB after
+  the atlas bake, 94 MB after the terrain mesh).
+- **Android**: `ArchiveSource.openArchive` returns the unified
+  `BigSource`; `FileTree` overrides it with `StreamedBigArchive`
+  over the real file (archives are never read whole again), the
+  SAF tree keeps the in-memory default (content streams cannot
+  seek), `arc()` in the loader returns the interface, and evicted
+  one-shot archives are closed. Compile-verified against
+  android-34 as in the previous slices.
+
+Remaining limits, honestly: a streamed archive keeps its file open
+for its lifetime (the loader's cache holds a handful); extraction
+is one synchronized cursor, so parallel entry reads serialize;
+and the SAF route — only used when all-files access is declined —
+still pays the whole-archive memory cost it always did.
+
 ## Honest gaps — what is NOT parsed yet
 
 - **Terrain texture pixels**: the sampling pipeline is implemented
