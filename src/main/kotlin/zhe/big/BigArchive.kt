@@ -22,19 +22,19 @@ data class BigEntry(val name: String, val offset: Long, val size: Long)
  */
 class BigArchive private constructor(
     private val bytes: ByteArray,
-    val magic: String,
-    val declaredSize: Long,
-    val firstFileOffset: Long,
-    val entries: List<BigEntry>
-) {
-    private val byName: Map<String, BigEntry> = entries.associateBy { normalize(it.name) }
+    override val magic: String,
+    override val declaredSize: Long,
+    override val firstFileOffset: Long,
+    override val entries: List<BigEntry>
+) : BigSource {
+    private val byName: Map<String, BigEntry> = entries.associateBy { normalizeBigName(it.name) }
 
     /** Case-insensitive lookup; '/' and '\' are treated as the same separator. */
-    fun find(name: String): BigEntry? = byName[normalize(name)]
+    override fun find(name: String): BigEntry? = byName[normalizeBigName(name)]
 
-    fun contains(name: String): Boolean = find(name) != null
+    override fun contains(name: String): Boolean = find(name) != null
 
-    fun extract(entry: BigEntry): ByteArray {
+    override fun extract(entry: BigEntry): ByteArray {
         val start = entry.offset
         val stop = start + entry.size
         if (start < 0 || stop > bytes.size) {
@@ -45,12 +45,9 @@ class BigArchive private constructor(
         return bytes.copyOfRange(start.toInt(), stop.toInt())
     }
 
-    fun extract(name: String): ByteArray? = find(name)?.let { extract(it) }
+    override fun extract(name: String): ByteArray? = find(name)?.let { extract(it) }
 
     companion object {
-        private fun normalize(name: String): String =
-            name.replace('/', '\\').trim().lowercase()
-
         fun parse(bytes: ByteArray): BigArchive {
             val r = BinReader(bytes)
             val magic = r.latin1(4)
