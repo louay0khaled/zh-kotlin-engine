@@ -376,6 +376,38 @@ object EngineLoader {
      * content has been extracted, so a scene build does not hold them
      * all at once.
      */
+    /**
+     * Run [block], logging its start and its elapsed seconds. On a phone
+     * these per-phase timings ARE the diagnosis when a load feels stuck:
+     * the last "…" line without a "✓" is the step that is still running.
+     */
+    private fun <T> timed(log: (String) -> Unit, step: String, block: () -> T): T {
+        log("… $step")
+        val t0 = System.currentTimeMillis()
+        val result = block()
+        val secs = (System.currentTimeMillis() - t0) / 1000.0
+        log("✓ $step — ${String.format(java.util.Locale.US, "%.1f", secs)}s")
+        return result
+    }
+
+    private var modelsCacheDir: String? = null
+    private var modelsCache: TemplateModels? = null
+
+    /**
+     * [TemplateModels] for an extracted-INI dir, loaded once and shared
+     * by the viewer scene and the match bundle (slice 12 loaded it twice,
+     * once per consumer, on the phone's critical path).
+     */
+    private fun templateModels(iniExtractDir: File): TemplateModels {
+        val key = iniExtractDir.absolutePath
+        val cached = modelsCache
+        if (cached != null && modelsCacheDir == key) return cached
+        val loaded = TemplateModels.load(iniExtractDir)
+        modelsCache = loaded
+        modelsCacheDir = key
+        return loaded
+    }
+
     private class LoadContext(
         private val source: ArchiveSource,
         private val log: (String) -> Unit
@@ -544,7 +576,7 @@ object EngineLoader {
                 val mapEntry = maps!!.entries.firstOrNull {
                     basename(it.name).equals("Tournament Tundra.map", ignoreCase = true)
                 } ?: throw IllegalStateException("'Tournament Tundra.map' entry not found in MapsZH.big")
-                val map = ZhMap.parse(maps!!.extract(mapEntry))
+                val map = timed(log, "parse map (viewer scene)") { ZhMap.parse(maps!!.extract(mapEntry)) }
                 // The map is parsed; the 40 MB archive index can go
                 // before the heavy phases start.
                 ctx.evictArc("MapsZH.big"); maps = null
@@ -552,7 +584,7 @@ object EngineLoader {
                 val heightfield = TerrainHeightfield.fromHeightMap(hm)
                 step = "bake terrain"
                 var texSet: TerrainTextureSet? = TerrainTextureSet(texArcs, inizhArc)
-                val bake = TerrainBaker.bake(map.blendTile!!, texSet!!, pixelsPerCell = 4)
+                val bake = timed(log, "bake terrain") { TerrainBaker.bake(map.blendTile!!, texSet!!, pixelsPerCell = 4) }
                 val terrainTris = heightfield.buildTriangles(bake.atlas)
                 // The bake consumed the terrain archives (the largest
                 // files in the game). Release them before model
@@ -563,8 +595,8 @@ object EngineLoader {
                 extractIni(inizhArc, iniExtractDir)
                 ctx.evictArc("INIZH.big"); inizh = null
                 step = "build scene"
-                val models = TemplateModels.load(iniExtractDir)
-                val scene = SceneBuilder.build(map, heightfield, terrainTris, models, w3dList, libraries)
+                val models = templateModels(iniExtractDir)
+                val scene = timed(log, "build scene") { SceneBuilder.build(map, heightfield, terrainTris, models, w3dList, libraries) }
                 val w = hm.width * TerrainHeightfield.CELL_WORLD
                 val h = hm.height * TerrainHeightfield.CELL_WORLD
                 val center = Vec3(w / 2f, h / 2f, 110f)
@@ -639,8 +671,8 @@ object EngineLoader {
 
             step = "load INI data"
             extractIni(inizhArc, iniExtractDir)
-            val db = TemplateDb.load(iniExtractDir)
-            val models = TemplateModels.load(iniExtractDir)
+            val db = timed(log, "load INI data (TemplateDb)") { TemplateDb.load(iniExtractDir) }
+            val models = templateModels(iniExtractDir)
 
             val staticTris: List<RenderTri>
             if (prebuiltScene != null) {
@@ -657,18 +689,18 @@ object EngineLoader {
                 // TerrainTextureSet reads Terrain.ini out of INIZH, so the
                 // archive is evicted only after the bake consumed it.
                 val texSet = TerrainTextureSet(texArcs, inizhArc)
-                val bake = TerrainBaker.bake(map.blendTile!!, texSet, pixelsPerCell = 4)
+                val bake = timed(log, "bake terrain (match)") { TerrainBaker.bake(map.blendTile!!, texSet, pixelsPerCell = 4) }
                 val terrainTris = heightfield.buildTriangles(bake.atlas)
                 ctx.evictArc("TerrainZH.big"); ctx.evictArc("Terrain.big")
                 ctx.evictArc("INIZH.big"); inizh = null
                 step = "build scene"
-                staticTris = SceneBuilder.build(map, heightfield, terrainTris, models, w3dList, libraries).triangles
+                staticTris = timed(log, "build scene (match)") { SceneBuilder.build(map, heightfield, terrainTris, models, w3dList, libraries).triangles }
             }
 
             step = "build match"
             val world = SimWorld(map)
             val grid = PassabilityGrid.fromMap(world, db)
-            val session = GameSession(db, world, grid)
+            val session = timed(log, "build match (GameSession)") { GameSession(db, world, grid) }
             val borderWorld = heightfield.borderSize * TerrainHeightfield.CELL_WORLD
             val w = hm.width * TerrainHeightfield.CELL_WORLD
             val h = hm.height * TerrainHeightfield.CELL_WORLD

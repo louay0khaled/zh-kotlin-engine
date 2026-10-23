@@ -59,6 +59,18 @@ class MainActivity : Activity() {
     private var packets: List<RenderPacket> = emptyList()
     private var packetIndex = 0
     private var loadThread: Thread? = null
+
+    /** Latest loader step, mirrored live to the status view while loading. */
+    @Volatile
+    private var lastLoadStep: String = ""
+
+    /** Set once a load's final report is on screen (stops the heartbeat). */
+    @Volatile
+    private var loadFinished: Boolean = true
+
+    /** Incremented per load; a stale heartbeat chain stops when it lapses. */
+    @Volatile
+    private var loadGeneration: Int = 0
     private var awaitingFilesAccess = false
     private var pendingSafFolder = WHICH_ZH
     private var loadReport: String = ""
@@ -239,7 +251,11 @@ class MainActivity : Activity() {
         try {
             val stack = ArrayDeque<Pair<File, Int>>()
             stack.add(storageRoot() to 0)
+            var visited = 0
             while (stack.isNotEmpty()) {
+                // Hard cap: a pathological storage tree must never turn
+                // this best-effort scan into an endless load.
+                if (++visited > 6000) break
                 val (dir, depth) = stack.removeLast()
                 val children = dir.listFiles() ?: continue
                 val score = children.count { it.isFile && it.name.lowercase() in markers }
@@ -437,12 +453,35 @@ class MainActivity : Activity() {
 
     private fun reloadData() {
         if (loadThread?.isAlive == true) return
-        statusView.text = "Loading game data…"
         playButton.isEnabled = false
         val extractDir = File(filesDir, "ini-extract")
+        // Live narration (owner's device report 2026-10-24: the load sat
+        // on "Loading game data…" indefinitely with no error and no way
+        // to tell which step it was in — every log line used to be
+        // buffered and rendered only at the very end). Now each step is
+        // mirrored to the status view as it happens, and a 1-second
+        // heartbeat shows the elapsed time next to the current step, so
+        // a slow or stuck phase names itself on screen.
+        loadFinished = false
+        lastLoadStep = "starting"
+        val generation = ++loadGeneration
+        val startedAt = System.currentTimeMillis()
+        statusView.text = "Loading game data… 0s — starting"
+        val heartbeat = object : Runnable {
+            override fun run() {
+                if (loadFinished || generation != loadGeneration) return
+                val secs = (System.currentTimeMillis() - startedAt) / 1000
+                statusView.text = "Loading game data… ${secs}s — $lastLoadStep"
+                statusView.postDelayed(this, 1000)
+            }
+        }
+        statusView.postDelayed(heartbeat, 1000)
         loadThread = Thread {
             val lines = mutableListOf<String>()
-            val log: (String) -> Unit = { line -> synchronized(lines) { lines += line } }
+            val log: (String) -> Unit = { line ->
+                synchronized(lines) { lines += line }
+                lastLoadStep = line
+            }
             var loaded: List<RenderPacket> = emptyList()
             var game: GameBundle? = null
             try {
@@ -468,6 +507,7 @@ class MainActivity : Activity() {
             val all = loaded + EngineLoader.selfTestPacket()
             val report = synchronized(lines) { lines.joinToString("\n") }
             runOnUiThread {
+                loadFinished = true
                 packets = all
                 packetIndex = 0
                 loadReport = report
