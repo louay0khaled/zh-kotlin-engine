@@ -93,6 +93,8 @@ fun runAllTests() {
     testScene()
     println("== ANIMATION (stage 4 slice 8) ==")
     testAnim()
+    println("== GAME SESSION (stage 4 slice 12) ==")
+    testGame()
     if (!Check.summary()) exitProcess(1)
 }
 
