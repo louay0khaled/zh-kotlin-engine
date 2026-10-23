@@ -6,9 +6,11 @@ import android.provider.DocumentsContract
 import zhe.big.BigArchive
 import zhe.big.BigSource
 import zhe.big.StreamedBigArchive
+import zhe.game.GameSession
 import zhe.map.ZhMap
 import zhe.render3d.Animator
 import zhe.render3d.HouseColor
+import zhe.render3d.ModelRenderData
 import zhe.render3d.PlacedMesh
 import zhe.render3d.RenderTexture
 import zhe.render3d.RenderTri
@@ -22,6 +24,10 @@ import zhe.render3d.W3dAnimation
 import zhe.render3d.W3dAnimationExtractor
 import zhe.render3d.W3dGeometryExtractor
 import zhe.render3d.W3dModel
+import zhe.render3d.buildModelRenderData
+import zhe.sim.PassabilityGrid
+import zhe.sim.SimWorld
+import zhe.sim.TemplateDb
 import zhe.w3d.Vec3
 import java.io.File
 import kotlin.math.max
@@ -148,6 +154,14 @@ interface ArchiveSource {
     fun describe(): String
 
     /**
+     * Short human-readable origin of ONE archive for the status report
+     * (slice 12 diagnosis rule: a pasted status must show which folder
+     * every used archive came from). The default is the source's own
+     * description; layered sources name the owning side.
+     */
+    fun originOf(basename: String): String = describe()
+
+    /**
      * Open the named archive through the engine's unified [BigSource]
      * surface (slice 11). The default reads the whole file and parses it
      * in memory — the only route SAF allows, since content streams
@@ -213,8 +227,8 @@ class SafTree(private val resolver: ContentResolver, private val treeUri: Uri) :
 /**
  * Direct-file access (all-files permission): walks [root] recursively and
  * indexes every file by lowercase basename — the same merge semantics as
- * the SAF walk, so a game folder whose base-game archives live in a
- * subfolder (e.g. "zero hour/ZH_Generals") resolves in one scan.
+ * the SAF walk, so a game folder whose archives live in a subfolder
+ * resolves in one scan.
  */
 class FileTree(val root: File, maxDepth: Int = 5) : ArchiveSource {
     val files: Map<String, File>
@@ -242,6 +256,7 @@ class FileTree(val root: File, maxDepth: Int = 5) : ArchiveSource {
     override val bigCount: Int get() = files.keys.count { it.endsWith(".big") }
     override fun bigNames(): List<String> = files.keys.filter { it.endsWith(".big") }.sorted()
     override fun describe(): String = "Files under ${root.absolutePath}"
+    override fun originOf(basename: String): String = "files: ${root.absolutePath}"
 
     override fun has(basename: String): Boolean = files.containsKey(basename.lowercase())
 
@@ -257,10 +272,158 @@ class FileTree(val root: File, maxDepth: Int = 5) : ArchiveSource {
     }
 }
 
+/**
+ * Slice 12: the two game folders layered as one archive surface — the
+ * owner keeps Zero Hour and the classic base game in SEPARATE folders.
+ * Lookup consults the ZH side first, so when both folders hold the same
+ * basename the ZH copy wins (the retail layering: ZH shadows the base
+ * game), and the per-type search orders the loader already uses
+ * (W3DZH.big → W3D.big → W3DEnglishZH.big, ...) simply run across the
+ * union. Either side may be null (folder not picked/found).
+ */
+class LayeredSource(
+    val zh: ArchiveSource?,
+    val classic: ArchiveSource?
+) : ArchiveSource {
+    override val fileCount: Int get() = (zh?.fileCount ?: 0) + (classic?.fileCount ?: 0)
+    override val bigCount: Int get() = (zh?.bigCount ?: 0) + (classic?.bigCount ?: 0)
+
+    override fun bigNames(): List<String> =
+        ((zh?.bigNames() ?: emptyList()) + (classic?.bigNames() ?: emptyList())).distinct().sorted()
+
+    override fun has(basename: String): Boolean =
+        zh?.has(basename) == true || classic?.has(basename) == true
+
+    /** The side that serves [basename] under the layering rule (ZH first). */
+    private fun ownerOf(basename: String): ArchiveSource? = when {
+        zh?.has(basename) == true -> zh
+        classic?.has(basename) == true -> classic
+        else -> null
+    }
+
+    override fun read(basename: String): ByteArray? = ownerOf(basename)?.read(basename)
+
+    override fun openArchive(basename: String): BigSource? = ownerOf(basename)?.openArchive(basename)
+
+    override fun originOf(basename: String): String = when {
+        zh?.has(basename) == true -> "ZH folder"
+        classic?.has(basename) == true -> "Classic folder"
+        else -> "not found in either folder"
+    }
+
+    override fun describe(): String =
+        "ZH: ${zh?.describe() ?: "not set"} | Classic: ${classic?.describe() ?: "not set"}"
+}
+
+/**
+ * Everything a playable match needs (slice 12): the live [GameSession],
+ * the static scene triangles for the map (terrain + placed objects —
+ * the same soup the Tundra viewer packet shows), the heightfield for
+ * grounding/picking, and a lazy per-template model resolver for the
+ * dynamic units. The W3D archives and texture libraries stay referenced
+ * for the bundle's lifetime so models resolve on first use; streamed
+ * archives make that cheap (indexes only).
+ */
+class GameBundle(
+    val session: GameSession,
+    val staticTris: List<RenderTri>,
+    val heightfield: TerrainHeightfield,
+    /** Full-grid world offset of the sim's playable origin (the map border, in world units). */
+    val borderWorld: Float,
+    val focusCenter: Vec3,
+    val focusRadius: Float,
+    /** The human base anchor in full-grid world coordinates — the camera starts here. */
+    val humanStartWorld: Vec3,
+    private val models: TemplateModels,
+    private val w3dArchives: List<BigSource>,
+    private val libraries: List<TextureLibrary>
+) {
+    private val modelCache = HashMap<String, ModelRenderData?>()
+
+    /** Model-space render data for a template, resolved once and cached (null when it has no renderable model). */
+    fun modelFor(templateName: String): ModelRenderData? = synchronized(modelCache) {
+        if (modelCache.containsKey(templateName)) return modelCache[templateName]
+        val data = resolveModel(templateName)
+        modelCache[templateName] = data
+        data
+    }
+
+    private fun resolveModel(templateName: String): ModelRenderData? {
+        val ref = models.baseModelOf(templateName) ?: return null
+        val found = w3dArchives.firstNotNullOfOrNull {
+            SceneBuilder.findModelBytes(it, ref.modelName)
+        } ?: return null
+        val model = try {
+            W3dGeometryExtractor.extract(found.first, found.second)
+        } catch (e: Exception) {
+            return null
+        }
+        val data = buildModelRenderData(model, libraries, ref.treeTextureName)
+        return if (data.completeMeshCount == 0) null else data
+    }
+}
+
 object EngineLoader {
 
     private fun basename(path: String): String =
         path.replace('/', '\\').substringAfterLast('\\')
+
+    /**
+     * Per-load archive cache over one [ArchiveSource]: parses each
+     * archive at most once, logs every opened archive WITH its origin
+     * (the slice-12 diagnosis rule), and closes streamed archives on
+     * eviction. Heavy one-shot archives are evicted as soon as their
+     * content has been extracted, so a scene build does not hold them
+     * all at once.
+     */
+    private class LoadContext(
+        private val source: ArchiveSource,
+        private val log: (String) -> Unit
+    ) {
+        private val arcCache = HashMap<String, BigSource?>()
+
+        fun arc(basename: String): BigSource? {
+            val key = basename.lowercase()
+            if (arcCache.containsKey(key)) return arcCache[key]
+            val parsed = try {
+                source.openArchive(basename)
+            } catch (e: Exception) {
+                log("archive $basename: parse failed (${e.message})")
+                null
+            }
+            if (parsed != null) log("archive $basename ← ${source.originOf(basename)}")
+            arcCache[key] = parsed
+            return parsed
+        }
+
+        fun evictArc(basename: String) {
+            // Call sites evict only once the archive's content has been
+            // fully extracted and no other holder remains.
+            val removed = arcCache.remove(basename.lowercase())
+            if (removed is StreamedBigArchive) {
+                try {
+                    removed.close()
+                } catch (_: Exception) {
+                    // Already closed / never opened cleanly — nothing to do.
+                }
+            }
+        }
+
+        /**
+         * The model-texture libraries (TexturesZH over Textures), built
+         * ONCE per load and shared by every packet/bundle of that load.
+         * (Before slice 12 the Radar Van and Tundra blocks each built
+         * their own pair; TextureLibrary caches decoded textures per
+         * instance, so every shared texture was decoded twice and both
+         * copies stayed alive through the scene build's memory peak.)
+         */
+        fun textureLibraries(): List<TextureLibrary> {
+            val libraries = mutableListOf<TextureLibrary>()
+            arc("TexturesZH.big")?.let { libraries += TextureLibrary(it) }
+            arc("Textures.big")?.let { libraries += TextureLibrary(it) }
+            return libraries
+        }
+    }
 
     /** The code-built verification archive, parsed by the real engine. */
     fun selfTestPacket(): RenderPacket {
@@ -286,60 +449,26 @@ object EngineLoader {
     }
 
     /**
-     * Load every packet the picked folder can support. Each packet is
-     * attempted independently: a missing archive or an out-of-memory
-     * on a huge one skips that packet with a logged reason instead of
-     * taking the app down. Memory profile (slice 11): direct-file
-     * sources stream every archive from disk — only headers, indexes
-     * and extracted entries are ever in memory; the SAF fallback still
-     * parses whole byte arrays, the only route content streams allow.
+     * Load every viewer packet the picked folders can support. Each
+     * packet is attempted independently and reports its outcome as a
+     * first-class status line — READY, UNAVAILABLE with the missing
+     * archives NAMED, or FAILED with the step that threw — so a pasted
+     * status is enough to diagnose a device (the slice-12 fix for the
+     * build-#26 report "only the Radar Van appears": the old code
+     * logged one generic line that the View button then overwrote).
+     * Memory profile (slice 11): direct-file sources stream every
+     * archive from disk; the SAF fallback still parses whole byte
+     * arrays, the only route content streams allow.
      */
-    fun loadFromTree(
-        resolver: ContentResolver,
-        treeUri: Uri,
-        iniExtractDir: File,
-        log: (String) -> Unit
-    ): List<RenderPacket> = loadFrom(SafTree(resolver, treeUri), iniExtractDir, log)
-
     fun loadFrom(
         source: ArchiveSource,
         iniExtractDir: File,
         log: (String) -> Unit
     ): List<RenderPacket> {
-        val tree = source
-        log("Scan: ${source.describe()} — ${source.fileCount} files, ${source.bigCount} .big: ${source.bigNames().joinToString(", ")}")
+        log("Sources: ${source.describe()} — ${source.fileCount} files, ${source.bigCount} .big: ${source.bigNames().joinToString(", ")}")
+        val ctx = LoadContext(source, log)
         val packets = mutableListOf<RenderPacket>()
-
-        // Parsed archives are memoized for the whole load: the same file
-        // (TexturesZH.big above all) is needed by several packets, and
-        // re-reading + re-parsing a second copy is pure memory pressure.
-        // Heavy one-shot archives are evicted as soon as their content has
-        // been extracted, so the scene build does not hold them all at once.
-        val arcCache = HashMap<String, BigSource?>()
-        fun arc(basename: String): BigSource? {
-            val key = basename.lowercase()
-            if (arcCache.containsKey(key)) return arcCache[key]
-            val parsed = try {
-                tree.openArchive(basename)
-            } catch (e: Exception) {
-                log("$basename: parse failed (${e.message})")
-                null
-            }
-            arcCache[key] = parsed
-            return parsed
-        }
-        fun evictArc(basename: String) {
-            // Call sites evict only once the archive's content has been
-            // fully extracted and no other holder remains (see below).
-            val removed = arcCache.remove(basename.lowercase())
-            if (removed is StreamedBigArchive) {
-                try {
-                    removed.close()
-                } catch (_: Exception) {
-                    // Already closed / never opened cleanly — nothing to do.
-                }
-            }
-        }
+        val libraries = ctx.textureLibraries()
 
         // ---- Radar Van (animated model) ----
         // The Radar Van is a base-game unit: its model ships in W3D.big,
@@ -350,7 +479,7 @@ object EngineLoader {
             var modelArcName = ""
             var entry: zhe.big.BigEntry? = null
             for (candidate in listOf("W3DZH.big", "W3D.big", "W3DEnglishZH.big")) {
-                val a = arc(candidate) ?: continue
+                val a = ctx.arc(candidate) ?: continue
                 val e = a.entries.firstOrNull {
                     basename(it.name).equals("UVRadarVan.w3d", ignoreCase = true)
                 }
@@ -358,9 +487,6 @@ object EngineLoader {
                     modelArc = a; modelArcName = candidate; entry = e; break
                 }
             }
-            val libraries = mutableListOf<TextureLibrary>()
-            arc("TexturesZH.big")?.let { libraries += TextureLibrary(it) }
-            arc("Textures.big")?.let { libraries += TextureLibrary(it) }
             val foundArc = modelArc
             val foundEntry = entry
             if (foundArc != null && foundEntry != null && libraries.isNotEmpty()) {
@@ -381,49 +507,62 @@ object EngineLoader {
                     focusCenter = center, focusRadius = radius,
                     suggestedDistance = radius * 2.6f
                 )
-                log("Radar Van packet ready (model from $modelArcName)")
+                log("Radar Van: READY (model from $modelArcName)")
             } else {
-                log("Radar Van: UVRadarVan.w3d not found in W3DZH.big / W3D.big / W3DEnglishZH.big, or no texture archive (found: ${tree.bigCount} .big files)")
+                val reasons = mutableListOf<String>()
+                if (foundArc == null) reasons += "UVRadarVan.w3d not found in W3DZH.big / W3D.big / W3DEnglishZH.big"
+                if (libraries.isEmpty()) reasons += "no texture archive (TexturesZH.big / Textures.big)"
+                log("Radar Van: UNAVAILABLE — ${reasons.joinToString("; ")}")
             }
         } catch (e: OutOfMemoryError) {
-            log("Radar Van skipped: out of memory loading its archives")
+            log("Radar Van: FAILED — out of memory loading its archives")
         } catch (e: Exception) {
-            log("Radar Van failed: ${e.message}")
+            log("Radar Van: FAILED — ${e.message}")
         }
 
         // ---- Tournament Tundra (3D scene) ----
+        var step = "open archives"
         try {
-            var maps = arc("MapsZH.big")
-            var inizh = arc("INIZH.big")
+            var maps = ctx.arc("MapsZH.big")
+            var inizh = ctx.arc("INIZH.big")
             val w3dList = mutableListOf<BigSource>()
-            arc("W3DZH.big")?.let { w3dList += it }
-            arc("W3D.big")?.let { w3dList += it }
-            var texArcs = mutableListOf<BigSource>()
-            for (n in listOf("TexturesZH.big", "TerrainZH.big", "Terrain.big")) arc(n)?.let { texArcs += it }
-            val libraries = mutableListOf<TextureLibrary>()
-            arc("TexturesZH.big")?.let { libraries += TextureLibrary(it) }
-            arc("Textures.big")?.let { libraries += TextureLibrary(it) }
-            if (maps != null && inizh != null && w3dList.isNotEmpty() && texArcs.isNotEmpty() && libraries.isNotEmpty()) {
+            ctx.arc("W3DZH.big")?.let { w3dList += it }
+            ctx.arc("W3D.big")?.let { w3dList += it }
+            val texArcs = mutableListOf<BigSource>()
+            for (n in listOf("TexturesZH.big", "TerrainZH.big", "Terrain.big")) ctx.arc(n)?.let { texArcs += it }
+            val missing = mutableListOf<String>()
+            if (maps == null) missing += "MapsZH.big"
+            if (inizh == null) missing += "INIZH.big"
+            if (w3dList.isEmpty()) missing += "W3DZH.big or W3D.big"
+            if (texArcs.isEmpty()) missing += "a terrain texture archive (TexturesZH.big / TerrainZH.big / Terrain.big)"
+            if (libraries.isEmpty()) missing += "a model texture archive (TexturesZH.big / Textures.big)"
+            if (missing.isNotEmpty()) {
+                log("Tundra scene: UNAVAILABLE — missing ${missing.joinToString(", ")}")
+            } else {
                 val inizhArc = inizh!!
-                val mapEntry = maps!!.entries.first {
+                step = "parse map"
+                val mapEntry = maps!!.entries.firstOrNull {
                     basename(it.name).equals("Tournament Tundra.map", ignoreCase = true)
-                }
+                } ?: throw IllegalStateException("'Tournament Tundra.map' entry not found in MapsZH.big")
                 val map = ZhMap.parse(maps!!.extract(mapEntry))
-                // The map is parsed; the 40 MB archive bytes can go before
-                // the heavy phases start.
-                evictArc("MapsZH.big"); maps = null
+                // The map is parsed; the 40 MB archive index can go
+                // before the heavy phases start.
+                ctx.evictArc("MapsZH.big"); maps = null
                 val hm = map.heightMap!!
                 val heightfield = TerrainHeightfield.fromHeightMap(hm)
+                step = "bake terrain"
                 var texSet: TerrainTextureSet? = TerrainTextureSet(texArcs, inizhArc)
                 val bake = TerrainBaker.bake(map.blendTile!!, texSet!!, pixelsPerCell = 4)
                 val terrainTris = heightfield.buildTriangles(bake.atlas)
-                // The bake consumed the terrain archives (the largest files
-                // in the game). Release them before model extraction peaks.
+                // The bake consumed the terrain archives (the largest
+                // files in the game). Release them before model
+                // extraction peaks.
                 texSet = null
-                texArcs = mutableListOf()
-                evictArc("TerrainZH.big"); evictArc("Terrain.big")
+                ctx.evictArc("TerrainZH.big"); ctx.evictArc("Terrain.big")
+                step = "extract INI"
                 extractIni(inizhArc, iniExtractDir)
-                evictArc("INIZH.big"); inizh = null
+                ctx.evictArc("INIZH.big"); inizh = null
+                step = "build scene"
                 val models = TemplateModels.load(iniExtractDir)
                 val scene = SceneBuilder.build(map, heightfield, terrainTris, models, w3dList, libraries)
                 val w = hm.width * TerrainHeightfield.CELL_WORLD
@@ -436,25 +575,134 @@ object EngineLoader {
                     detail = "${scene.placed.size} objects placed, ${scene.triangles.size} triangles (terrain ${scene.terrainTriangleCount})",
                     staticTris = scene.triangles,
                     model = null, anim = null,
-                    // Static packet: its triangles are already textured, so
-                    // it must not pin the texture archives for its lifetime
-                    // (the animated packet keeps its own library refs).
+                    // Static packet: its triangles are already textured,
+                    // so it must not pin the texture archives for its
+                    // lifetime (the animated packet keeps its own refs).
                     libraries = emptyList(),
                     focusCenter = center, focusRadius = radius,
                     suggestedDistance = radius * 1.05f,
                     suggestedElevation = 44f
                 )
-                log("Tundra packet ready: ${scene.placed.size} objects placed")
-            } else {
-                log("Tundra needs MapsZH.big + INIZH.big + W3D(ZH).big + terrain/textures archives")
+                log("Tundra scene: READY — ${scene.placed.size} objects placed")
             }
         } catch (e: OutOfMemoryError) {
-            log("Tundra skipped: out of memory loading its archives")
+            log("Tundra scene: FAILED at $step — out of memory")
         } catch (e: Exception) {
-            log("Tundra failed: ${e.message}")
+            log("Tundra scene: FAILED at $step — ${e.message}")
         }
 
         return packets
+    }
+
+    /**
+     * Build the playable match (slice 12): the Tundra scene for the
+     * static layer plus a live [GameSession] (human America vs the GLA
+     * SkirmishAi) over the real data. When the viewer load already
+     * built the Tundra packet, its triangles are reused instead of
+     * baking the terrain a second time. Failures report exactly like
+     * the viewer packets: UNAVAILABLE with named archives, or FAILED
+     * with the step — and return null.
+     */
+    fun loadGame(
+        source: ArchiveSource,
+        iniExtractDir: File,
+        prebuiltScene: RenderPacket?,
+        log: (String) -> Unit
+    ): GameBundle? {
+        val ctx = LoadContext(source, log)
+        var step = "open archives"
+        try {
+            var maps = ctx.arc("MapsZH.big")
+            var inizh = ctx.arc("INIZH.big")
+            val w3dList = mutableListOf<BigSource>()
+            ctx.arc("W3DZH.big")?.let { w3dList += it }
+            ctx.arc("W3D.big")?.let { w3dList += it }
+            val libraries = ctx.textureLibraries()
+            val missing = mutableListOf<String>()
+            if (maps == null) missing += "MapsZH.big"
+            if (inizh == null) missing += "INIZH.big"
+            if (w3dList.isEmpty()) missing += "W3DZH.big or W3D.big"
+            if (libraries.isEmpty()) missing += "a model texture archive (TexturesZH.big / Textures.big)"
+            if (missing.isNotEmpty()) {
+                log("Play match: UNAVAILABLE — missing ${missing.joinToString(", ")}")
+                return null
+            }
+            val inizhArc = inizh!!
+            step = "parse map"
+            val mapEntry = maps!!.entries.firstOrNull {
+                basename(it.name).equals("Tournament Tundra.map", ignoreCase = true)
+            } ?: throw IllegalStateException("'Tournament Tundra.map' entry not found in MapsZH.big")
+            val map = ZhMap.parse(maps!!.extract(mapEntry))
+            ctx.evictArc("MapsZH.big"); maps = null
+            val hm = map.heightMap!!
+            val heightfield = TerrainHeightfield.fromHeightMap(hm)
+
+            step = "load INI data"
+            extractIni(inizhArc, iniExtractDir)
+            val db = TemplateDb.load(iniExtractDir)
+            val models = TemplateModels.load(iniExtractDir)
+
+            val staticTris: List<RenderTri>
+            if (prebuiltScene != null) {
+                staticTris = prebuiltScene.staticTris
+                ctx.evictArc("INIZH.big"); inizh = null
+            } else {
+                step = "bake terrain"
+                val texArcs = mutableListOf<BigSource>()
+                for (n in listOf("TexturesZH.big", "TerrainZH.big", "Terrain.big")) ctx.arc(n)?.let { texArcs += it }
+                if (texArcs.isEmpty()) {
+                    log("Play match: UNAVAILABLE — missing a terrain texture archive (TexturesZH.big / TerrainZH.big / Terrain.big)")
+                    return null
+                }
+                // TerrainTextureSet reads Terrain.ini out of INIZH, so the
+                // archive is evicted only after the bake consumed it.
+                val texSet = TerrainTextureSet(texArcs, inizhArc)
+                val bake = TerrainBaker.bake(map.blendTile!!, texSet, pixelsPerCell = 4)
+                val terrainTris = heightfield.buildTriangles(bake.atlas)
+                ctx.evictArc("TerrainZH.big"); ctx.evictArc("Terrain.big")
+                ctx.evictArc("INIZH.big"); inizh = null
+                step = "build scene"
+                staticTris = SceneBuilder.build(map, heightfield, terrainTris, models, w3dList, libraries).triangles
+            }
+
+            step = "build match"
+            val world = SimWorld(map)
+            val grid = PassabilityGrid.fromMap(world, db)
+            val session = GameSession(db, world, grid)
+            val borderWorld = heightfield.borderSize * TerrainHeightfield.CELL_WORLD
+            val w = hm.width * TerrainHeightfield.CELL_WORLD
+            val h = hm.height * TerrainHeightfield.CELL_WORLD
+            val center = Vec3(w / 2f, h / 2f, 110f)
+            val radius = sqrt(w * w + h * h) / 2f
+            val humanStart = world.playerStarts.entries.sortedBy { it.key }.first().value
+            val humanStartWorld = Vec3(
+                humanStart.first / 1000f + borderWorld,
+                humanStart.second / 1000f + borderWorld,
+                0f
+            )
+            val bundle = GameBundle(
+                session = session,
+                staticTris = staticTris,
+                heightfield = heightfield,
+                borderWorld = borderWorld,
+                focusCenter = center,
+                focusRadius = radius,
+                humanStartWorld = humanStartWorld.copy(
+                    z = heightfield.heightAtWorld(humanStartWorld.x, humanStartWorld.y)
+                ),
+                models = models,
+                w3dArchives = w3dList,
+                libraries = libraries
+            )
+            log("Play match: READY — America (you) vs GLA (AI), Tournament Tundra")
+            return bundle
+        } catch (e: OutOfMemoryError) {
+            log("Play match: FAILED at $step — out of memory")
+            return null
+        } catch (e: Exception) {
+            log("Play match: FAILED at $step — ${e.message}")
+            return null
+        }
     }
 
     /** Flatten INIZH.big's .ini entries into [dir] in the out/extract layout TemplateModels expects. */

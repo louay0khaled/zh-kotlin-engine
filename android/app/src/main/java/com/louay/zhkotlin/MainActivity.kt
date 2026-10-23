@@ -18,18 +18,36 @@ import android.widget.TextView
 import java.io.File
 
 /**
- * Slice 9 shell: a GL view, a status line, and three buttons — game data,
- * cycle the loaded views (self-test / Radar Van / Tundra scene, whichever
- * the data supports), and battery-exemption state.
+ * Slice 9 shell + slice 12 folders/play: a GL view, a status report,
+ * and buttons — the two game folders, cycle the loaded views
+ * (self-test / Radar Van / Tundra scene, whichever the data supports),
+ * play a match, and battery-exemption state.
  *
  * Game data NEVER ships in the APK: the app reads the retail archives
  * from the user's own copy of the game, the same legal distribution
- * model as the original port. The owner chose direct file access
- * (all-files permission) as the primary route — the app can then find
- * the archives wherever they live and read them as real files; the
- * user-picked SAF tree remains as the fallback when that access is not
- * granted. Without any data, the built-in self-test archive proves the
- * whole engine pipeline on-device.
+ * model as the original port. The owner keeps Zero Hour and the
+ * classic base game in SEPARATE folders, so each has its own picker
+ * and persisted path (slice 12, his explicit order), and the loader
+ * layers the two: ZH archives shadow same-named base archives. His
+ * on-device layout (given 2026-10-24, corrected by him the same
+ * night): the Zero Hour files live in the "Command and Conquer
+ * Generals Zero Hour Steam Edition" folder itself, and the CLASSIC
+ * base-game files live in its "ZH_Generals" subfolder — the two
+ * pickers default to exactly those paths when they exist on the
+ * device. Independently, when a picked folder does not itself hold a
+ * game's archives but a child of it does, the child becomes that
+ * game's root and the status says so. The user-picked SAF tree
+ * remains as the fallback for either folder when all-files access is
+ * not granted. Without any data, the built-in self-test archive
+ * proves the whole engine pipeline on-device.
+ *
+ * The status keeps the full load report under the current view's
+ * detail at all times: every packet/game outcome (READY / UNAVAILABLE
+ * with named archives / FAILED with the step) and every archive's
+ * origin folder stay visible — pasting the status is enough to
+ * diagnose the device (slice-12 fix for build #26's "only the Radar
+ * Van appears": the old one-line log was overwritten by the View
+ * button the moment the user went looking for the missing scene).
  */
 class MainActivity : Activity() {
 
@@ -37,30 +55,51 @@ class MainActivity : Activity() {
     private lateinit var statusView: TextView
     private lateinit var modeButton: Button
     private lateinit var batteryButton: Button
+    private lateinit var playButton: Button
     private var packets: List<RenderPacket> = emptyList()
     private var packetIndex = 0
     private var loadThread: Thread? = null
     private var awaitingFilesAccess = false
+    private var pendingSafFolder = WHICH_ZH
+    private var loadReport: String = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
 
-        val dataButton = Button(this).apply {
-            text = "Game data folder"
-            setOnClickListener { onDataButton() }
+        val folderBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val zhButton = Button(this).apply {
+            text = "Zero Hour folder"
+            setOnClickListener { onFolderButton(WHICH_ZH) }
         }
+        val classicButton = Button(this).apply {
+            text = "Classic folder"
+            setOnClickListener { onFolderButton(WHICH_CLASSIC) }
+        }
+        folderBar.addView(zhButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        folderBar.addView(classicButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(folderBar)
+
+        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         modeButton = Button(this).apply {
             text = "View: —"
             setOnClickListener { cyclePacket() }
         }
+        playButton = Button(this).apply {
+            text = "Play match"
+            isEnabled = false
+            setOnClickListener {
+                if (GameHolder.bundle != null) {
+                    startActivity(Intent(this@MainActivity, GameActivity::class.java))
+                }
+            }
+        }
         batteryButton = Button(this).apply {
             setOnClickListener { onBatteryButton() }
         }
-        bar.addView(dataButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f))
         bar.addView(modeButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        bar.addView(playButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         bar.addView(batteryButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f))
         root.addView(bar)
 
@@ -80,17 +119,12 @@ class MainActivity : Activity() {
         setContentView(root)
         refreshBatteryButton()
 
-        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
-        val fsPath = prefs.getString(KEY_FS_PATH, null)
-        val savedSaf = prefs.getString(KEY_TREE_URI, null)
-        when {
-            hasAllFilesAccess() -> beginLoadFiles(
-                fsPath?.let { File(it) } ?: findGameFolder() ?: storageRoot()
-            )
-            savedSaf != null -> beginLoad(Uri.parse(savedSaf))
-            else -> showSelfTestOnly(
+        if (hasAllFilesAccess() || zhUri() != null || classicUri() != null) {
+            reloadData()
+        } else {
+            showSelfTestOnly(
                 "No data folder picked yet — showing the built-in self-test. " +
-                    "Tap “Game data folder” and grant file access (or pick the folder holding the game's .big archives)."
+                    "Tap “Zero Hour folder” and grant file access (or pick the folder holding the game's .big archives)."
             )
         }
     }
@@ -102,12 +136,10 @@ class MainActivity : Activity() {
         if (awaitingFilesAccess) {
             awaitingFilesAccess = false
             if (hasAllFilesAccess()) {
-                val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
-                val fsPath = prefs.getString(KEY_FS_PATH, null)
-                beginLoadFiles(fsPath?.let { File(it) } ?: findGameFolder() ?: storageRoot())
+                reloadData()
             } else {
                 // Access not granted in Settings: fall back to the SAF picker.
-                pickFolder()
+                pickFolder(pendingSafFolder)
             }
         }
     }
@@ -116,6 +148,21 @@ class MainActivity : Activity() {
         if (::glView.isInitialized) glView.onPause()
         super.onPause()
     }
+
+    // ------------------------------------------------------------ persisted folder choices
+
+    private fun prefs() = getSharedPreferences(PREFS, MODE_PRIVATE)
+
+    /** The saved Zero Hour folder path (the pre-slice-12 single path migrates here). */
+    private fun zhPath(): String? =
+        prefs().getString(KEY_ZH_PATH, null) ?: prefs().getString(KEY_FS_PATH, null)
+
+    private fun classicPath(): String? = prefs().getString(KEY_CLASSIC_PATH, null)
+
+    private fun zhUri(): String? =
+        prefs().getString(KEY_ZH_URI, null) ?: prefs().getString(KEY_TREE_URI, null)
+
+    private fun classicUri(): String? = prefs().getString(KEY_CLASSIC_URI, null)
 
     // ------------------------------------------------------------ file access
 
@@ -127,12 +174,22 @@ class MainActivity : Activity() {
                 PackageManager.PERMISSION_GRANTED
         }
 
-    private fun onDataButton() {
+    private fun onFolderButton(which: Int) {
+        pendingSafFolder = which
         if (hasAllFilesAccess()) {
-            val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
-            val start = prefs.getString(KEY_FS_PATH, null)?.let { File(it) }
-                ?.takeIf { it.isDirectory } ?: storageRoot()
-            showFolderBrowser(start)
+            val start = (if (which == WHICH_ZH) zhPath() else classicPath())
+                ?.let { File(it) }?.takeIf { it.isDirectory }
+                ?: defaultFolder(which)?.takeIf { it.isDirectory }
+                ?: storageRoot()
+            showFolderBrowser(
+                start,
+                if (which == WHICH_ZH) "Zero Hour folder" else "Classic Generals folder"
+            ) { picked ->
+                prefs().edit()
+                    .putString(if (which == WHICH_ZH) KEY_ZH_PATH else KEY_CLASSIC_PATH, picked.absolutePath)
+                    .apply()
+                reloadData()
+            }
         } else if (Build.VERSION.SDK_INT >= 30) {
             awaitingFilesAccess = true
             try {
@@ -160,26 +217,25 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode != REQ_READ_PERM) return
         if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-            beginLoadFiles(findGameFolder() ?: storageRoot())
+            reloadData()
         } else {
-            pickFolder()
+            pickFolder(pendingSafFolder)
         }
     }
 
     private fun storageRoot(): File = Environment.getExternalStorageDirectory()
 
     /**
-     * Auto-locate the game folder: the shallowest directory under shared
-     * storage whose direct children hold at least two Zero Hour marker
-     * archives. A folder laid out like the owner's ("zero hour" holding
-     * the ZH archives, base-game archives in a subfolder) is found as
-     * that parent folder; the loader's recursive walk merges the rest.
+     * Auto-locate a game folder: the directory under shared storage
+     * whose DIRECT children hold the most of [markers]; ties go to the
+     * DEEPEST candidate — the real data folder (e.g. "ZH_Generals"),
+     * not a parent that merely contains it (slice 12: the old
+     * shallowest-wins rule parked the scan on the Steam Edition parent).
      */
-    private fun findGameFolder(): File? {
-        val markers = setOf("w3dzh.big", "inizh.big", "mapszh.big", "textureszh.big")
+    private fun findFolderWithMarkers(markers: Set<String>): File? {
         var best: File? = null
-        var bestScore = 1
-        var bestDepth = Int.MAX_VALUE
+        var bestScore = 0
+        var bestDepth = -1
         try {
             val stack = ArrayDeque<Pair<File, Int>>()
             stack.add(storageRoot() to 0)
@@ -187,7 +243,7 @@ class MainActivity : Activity() {
                 val (dir, depth) = stack.removeLast()
                 val children = dir.listFiles() ?: continue
                 val score = children.count { it.isFile && it.name.lowercase() in markers }
-                if (score > bestScore || (score == bestScore && score > 1 && depth < bestDepth)) {
+                if (score > bestScore || (score == bestScore && score > 0 && depth > bestDepth)) {
                     best = dir; bestScore = score; bestDepth = depth
                 }
                 if (depth < 3) {
@@ -204,7 +260,33 @@ class MainActivity : Activity() {
         return best
     }
 
-    private fun showFolderBrowser(start: File) {
+    /**
+     * The effective root for a game: [picked] itself when it directly
+     * holds marker archives; otherwise its best archive-holding child
+     * (one level down — "ZH_Generals" inside the Steam Edition folder),
+     * reported via the Boolean so the status can say the root is a
+     * child of the selected folder. Applies to both games' folders.
+     */
+    private fun resolveGameRoot(picked: File, markers: Set<String>): Pair<File, Boolean> {
+        fun directScore(dir: File): Int =
+            dir.listFiles()?.count { it.isFile && it.name.lowercase() in markers } ?: 0
+        if (directScore(picked) > 0) return picked to false
+        val children = picked.listFiles()
+            ?.filter { it.isDirectory && !it.name.startsWith(".") }
+            ?.sortedBy { it.name.lowercase() } ?: return picked to false
+        var best: File? = null
+        var bestScore = 0
+        for (child in children) {
+            val s = directScore(child)
+            if (s > bestScore) {
+                bestScore = s
+                best = child
+            }
+        }
+        return if (best != null) best to true else picked to false
+    }
+
+    private fun showFolderBrowser(start: File, title: String, onPicked: (File) -> Unit) {
         fun show(dir: File) {
             val subs = dir.listFiles()
                 ?.filter { it.isDirectory && !it.name.startsWith(".") }
@@ -214,7 +296,7 @@ class MainActivity : Activity() {
             if (parent != null) labels += "⬆  .."
             for (s in subs) labels += "📁  ${s.name}"
             AlertDialog.Builder(this)
-                .setTitle(dir.absolutePath)
+                .setTitle("$title\n${dir.absolutePath}")
                 .setItems(labels.toTypedArray()) { _, which ->
                     if (parent != null && which == 0) {
                         show(parent)
@@ -222,11 +304,7 @@ class MainActivity : Activity() {
                         show(subs[which - (if (parent != null) 1 else 0)])
                     }
                 }
-                .setPositiveButton("Use this folder") { _, _ ->
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                        .putString(KEY_FS_PATH, dir.absolutePath).apply()
-                    beginLoadFiles(dir)
-                }
+                .setPositiveButton("Use this folder") { _, _ -> onPicked(dir) }
                 .setNegativeButton("Cancel", null)
                 .show()
         }
@@ -262,9 +340,9 @@ class MainActivity : Activity() {
         }
     }
 
-    // ------------------------------------------------------------ SAF folder (fallback)
+    // ------------------------------------------------------------ SAF folder (fallback, per game)
 
-    private fun pickFolder() {
+    private fun pickFolder(which: Int) {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
             addFlags(
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or
@@ -272,13 +350,18 @@ class MainActivity : Activity() {
             )
         }
         @Suppress("DEPRECATION")
-        startActivityForResult(intent, REQ_TREE)
+        startActivityForResult(intent, if (which == WHICH_ZH) REQ_TREE_ZH else REQ_TREE_CLASSIC)
     }
 
     @Deprecated("Classic request-code flow; the app has no AndroidX dependency by design.")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != REQ_TREE || resultCode != RESULT_OK) return
+        if (resultCode != RESULT_OK) return
+        val which = when (requestCode) {
+            REQ_TREE_ZH -> WHICH_ZH
+            REQ_TREE_CLASSIC -> WHICH_CLASSIC
+            else -> return
+        }
         val uri = data?.data ?: return
         // takePersistableUriPermission accepts only the READ/WRITE mode bits
         // (0x3). The result intent's flags also carry the 0x40 bit (the grant
@@ -290,49 +373,106 @@ class MainActivity : Activity() {
         } catch (e: SecurityException) {
             // Non-persistable grant: the folder still works this session.
         }
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_TREE_URI, uri.toString()).apply()
-        beginLoad(uri)
+        prefs().edit()
+            .putString(if (which == WHICH_ZH) KEY_ZH_URI else KEY_CLASSIC_URI, uri.toString())
+            .apply()
+        reloadData()
     }
 
     // ------------------------------------------------------------ loading
+
+    /** The owner's known on-device folder for a game (defaults for the pickers, his stated layout). */
+    private fun defaultFolder(which: Int): File =
+        File(if (which == WHICH_ZH) DEFAULT_ZH_DIR else DEFAULT_CLASSIC_DIR)
+
+    /**
+     * One game's archive source (runs on the load thread): the picked
+     * folder as a FileTree over its resolved root under all-files
+     * access (with the child-descend rule + a status line naming the
+     * root); when nothing was picked, the owner's known on-device
+     * default for that game, then an auto-found folder; or the SAF
+     * tree when file access is unavailable.
+     */
+    private fun folderSource(which: Int, log: (String) -> Unit): ArchiveSource? {
+        val label = if (which == WHICH_ZH) "ZH" else "Classic"
+        val markers = if (which == WHICH_ZH) ZH_MARKERS else CLASSIC_MARKERS
+        if (hasAllFilesAccess()) {
+            val saved = (if (which == WHICH_ZH) zhPath() else classicPath())
+                ?.let { File(it) }?.takeIf { it.isDirectory }
+            val fromDefault = if (saved == null) {
+                defaultFolder(which).takeIf { it.isDirectory }
+            } else {
+                null
+            }
+            val found = saved ?: fromDefault ?: findFolderWithMarkers(markers)
+            if (found == null) {
+                log("$label folder: not found on this device")
+                return null
+            }
+            val (root, descended) = resolveGameRoot(found, markers)
+            log(
+                "$label root: ${root.absolutePath}" +
+                    (if (descended) " (child of selected folder)" else "") +
+                    (if (fromDefault != null && !descended) " (default layout on this device)" else "")
+            )
+            return FileTree(root)
+        }
+        val uriStr = if (which == WHICH_ZH) zhUri() else classicUri()
+        if (uriStr != null) {
+            log("$label folder: SAF tree")
+            return SafTree(contentResolver, Uri.parse(uriStr))
+        }
+        log("$label folder: not picked")
+        return null
+    }
 
     private fun showSelfTestOnly(note: String) {
         val packet = EngineLoader.selfTestPacket()
         packets = listOf(packet)
         packetIndex = 0
+        loadReport = note
+        playButton.isEnabled = false
         applyCurrentPacket()
-        statusView.text = note
     }
 
-    private fun beginLoad(treeUri: Uri) = runLoad { SafTree(contentResolver, treeUri) }
-
-    private fun beginLoadFiles(root: File) = runLoad { FileTree(root) }
-
-    private fun runLoad(factory: () -> ArchiveSource) {
+    private fun reloadData() {
         if (loadThread?.isAlive == true) return
         statusView.text = "Loading game data…"
+        playButton.isEnabled = false
         val extractDir = File(filesDir, "ini-extract")
         loadThread = Thread {
             val lines = mutableListOf<String>()
-            val loaded = try {
-                EngineLoader.loadFrom(factory(), extractDir) { line ->
-                    synchronized(lines) { lines += line }
+            val log: (String) -> Unit = { line -> synchronized(lines) { lines += line } }
+            var loaded: List<RenderPacket> = emptyList()
+            var game: GameBundle? = null
+            try {
+                val zh = folderSource(WHICH_ZH, log)
+                val classic = folderSource(WHICH_CLASSIC, log)
+                val source: ArchiveSource? = when {
+                    zh != null && classic != null -> LayeredSource(zh, classic)
+                    zh != null -> zh
+                    classic != null -> classic
+                    else -> null
+                }
+                if (source == null) {
+                    log("No game folder available — pick the Zero Hour folder (the Classic folder adds the base-game archives).")
+                } else {
+                    loaded = EngineLoader.loadFrom(source, extractDir, log)
+                    val tundra = loaded.firstOrNull { it.id == "tundra" }
+                    game = EngineLoader.loadGame(source, extractDir, tundra, log)
                 }
             } catch (e: Exception) {
                 synchronized(lines) { lines += "Load failed: ${e.message}" }
-                emptyList()
             }
+            GameHolder.bundle = game
             val all = loaded + EngineLoader.selfTestPacket()
+            val report = synchronized(lines) { lines.joinToString("\n") }
             runOnUiThread {
                 packets = all
                 packetIndex = 0
+                loadReport = report
+                playButton.isEnabled = game != null
                 applyCurrentPacket()
-                val logText = synchronized(lines) { lines.joinToString(" · ") }
-                statusView.text = if (loaded.isEmpty()) {
-                    "No usable game archives found there. $logText"
-                } else {
-                    logText
-                }
             }
         }.apply { isDaemon = true; start() }
     }
@@ -348,14 +488,47 @@ class MainActivity : Activity() {
         glView.renderer.applyPacket(packet)
         glView.renderer.azimuthDeg = -38f
         modeButton.text = "View: ${packet.label}"
-        statusView.text = "${packet.label}\n${packet.detail}"
+        // The load report stays under the view detail permanently — the
+        // View button can no longer erase a failure's reason.
+        statusView.text = buildString {
+            append(packet.label).append('\n').append(packet.detail)
+            if (loadReport.isNotEmpty()) {
+                append("\n———\n").append(loadReport)
+            }
+        }
     }
 
     companion object {
+        private const val WHICH_ZH = 0
+        private const val WHICH_CLASSIC = 1
+
+        /** Archives that mark a folder as the Zero Hour data root. */
+        private val ZH_MARKERS = setOf("inizh.big", "mapszh.big", "w3dzh.big", "textureszh.big")
+
+        /** Archives that mark a folder as the classic (base Generals) data root. */
+        private val CLASSIC_MARKERS = setOf("w3d.big", "textures.big", "terrain.big", "maps.big", "ini.big")
+
+        /**
+         * The owner's on-device layout (stated 2026-10-24): Zero Hour
+         * files in the Steam Edition folder itself; the classic
+         * base-game files in its ZH_Generals subfolder. The pickers
+         * and the loader default to these paths when they exist.
+         */
+        private const val DEFAULT_ZH_DIR =
+            "/storage/emulated/0/Generals/Command and Conquer Generals Zero Hour Steam Edition"
+        private const val DEFAULT_CLASSIC_DIR =
+            "/storage/emulated/0/Generals/Command and Conquer Generals Zero Hour Steam Edition/ZH_Generals"
+
         private const val PREFS = "zh-kotlin"
-        private const val KEY_TREE_URI = "tree_uri"
+        private const val KEY_ZH_PATH = "zh_path"
+        private const val KEY_CLASSIC_PATH = "classic_path"
+        private const val KEY_ZH_URI = "zh_uri"
+        private const val KEY_CLASSIC_URI = "classic_uri"
+        // Pre-slice-12 single-folder keys — read as the ZH folder for migration.
         private const val KEY_FS_PATH = "fs_path"
-        private const val REQ_TREE = 9001
+        private const val KEY_TREE_URI = "tree_uri"
+        private const val REQ_TREE_ZH = 9001
+        private const val REQ_TREE_CLASSIC = 9003
         private const val REQ_READ_PERM = 9002
     }
 }

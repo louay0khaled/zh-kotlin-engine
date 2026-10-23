@@ -55,6 +55,23 @@ class ZhRenderer : GLSurfaceView.Renderer {
     @Volatile
     var maxDistance: Float = 400f
 
+    /**
+     * Slice 12: live per-frame triangles for the playable match (unit
+     * models at sim positions, health bars, selection markers), built
+     * by the game activity from the latest published snapshot. When
+     * set, it replaces the animated-model path. The provider runs on
+     * the GL thread and must only read immutable snapshots.
+     */
+    @Volatile
+    var dynamicProvider: (() -> List<RenderTri>)? = null
+
+    @Volatile
+    var viewportWidth: Int = 0
+        private set
+    @Volatile
+    var viewportHeight: Int = 0
+        private set
+
     /** Called from the UI/loader thread when a packet becomes current. */
     fun applyPacket(p: RenderPacket) {
         packet = p
@@ -104,6 +121,8 @@ class ZhRenderer : GLSurfaceView.Renderer {
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
         GLES30.glViewport(0, 0, width, height)
+        viewportWidth = width
+        viewportHeight = height
         if (height > 0) currentAspect = width.toFloat() / height.toFloat()
     }
 
@@ -131,7 +150,13 @@ class ZhRenderer : GLSurfaceView.Renderer {
             GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, batch.vertexCount)
         }
 
-        if (p.isAnimated) {
+        val provider = dynamicProvider
+        if (provider != null) {
+            val tris = provider()
+            if (tris.isNotEmpty()) {
+                drawDynamic(tris)
+            }
+        } else if (p.isAnimated) {
             val anim = p.anim!!
             val elapsedSec = (System.nanoTime() - startNanos) / 1e9f
             val frame = (elapsedSec * anim.frameRate) % anim.numFrames
@@ -141,6 +166,71 @@ class ZhRenderer : GLSurfaceView.Renderer {
             }
         }
         GLES30.glBindVertexArray(0)
+    }
+
+    /**
+     * Cast the pick ray for NDC point ([ndcX], [ndcY]) and march it
+     * against the ground surface ([heightAt] in full-grid world
+     * coordinates), returning the world point where the ray meets the
+     * terrain — the game input's ground truth. Coarse march (2-unit
+     * steps) + bisection refinement; null when the ray never reaches
+     * the ground inside the frustum's far range.
+     */
+    fun screenRayToGround(ndcX: Float, ndcY: Float, heightAt: (Float, Float) -> Float): zhe.w3d.Vec3? {
+        val inv = FloatArray(16)
+        if (!Matrix.invertM(inv, 0, computeMvp(currentAspect), 0)) return null
+        fun unproject(z: Float): FloatArray {
+            val v = floatArrayOf(ndcX, ndcY, z, 1f)
+            val out = FloatArray(4)
+            Matrix.multiplyMV(out, 0, inv, 0, v, 0)
+            val w = out[3]
+            if (w == 0f) return out
+            return floatArrayOf(out[0] / w, out[1] / w, out[2] / w, 1f)
+        }
+        val near = unproject(-1f)
+        val far = unproject(1f)
+        val dx = far[0] - near[0]
+        val dy = far[1] - near[1]
+        val dz = far[2] - near[2]
+        val len = Math.sqrt((dx * dx + dy * dy + dz * dz).toDouble()).toFloat()
+        if (len <= 0f) return null
+        val ux = dx / len; val uy = dy / len; val uz = dz / len
+        fun groundGap(t: Float): Float =
+            (near[2] + uz * t) - heightAt(near[0] + ux * t, near[1] + uy * t)
+        var prevT = 0f
+        var t = 2f
+        while (t <= len) {
+            if (groundGap(t) <= 0f) {
+                var lo = prevT
+                var hi = t
+                repeat(10) {
+                    val mid = (lo + hi) / 2f
+                    if (groundGap(mid) <= 0f) hi = mid else lo = mid
+                }
+                val hit = (lo + hi) / 2f
+                return zhe.w3d.Vec3(near[0] + ux * hit, near[1] + uy * hit, near[2] + uz * hit)
+            }
+            prevT = t
+            t += 2f
+        }
+        return null
+    }
+
+    /** Project a world point to view pixels (null when behind the camera). For box-select hit tests. */
+    fun projectToScreen(p: zhe.w3d.Vec3): FloatArray? {
+        if (viewportWidth == 0 || viewportHeight == 0) return null
+        val mvp = computeMvp(currentAspect)
+        val v = floatArrayOf(p.x, p.y, p.z, 1f)
+        val out = FloatArray(4)
+        Matrix.multiplyMV(out, 0, mvp, 0, v, 0)
+        val w = out[3]
+        if (w <= 0f) return null
+        val ndcX = out[0] / w
+        val ndcY = out[1] / w
+        return floatArrayOf(
+            (ndcX + 1f) / 2f * viewportWidth,
+            (1f - ndcY) / 2f * viewportHeight
+        )
     }
 
     private var currentAspect: Float = 1f
@@ -343,9 +433,38 @@ class ZhRenderer : GLSurfaceView.Renderer {
     }
 }
 
+/**
+ * Touch contract for the playable match (slice 12). All coordinates
+ * are view pixels. A tap is a quick touch without meaningful movement;
+ * a one-finger drag is a selection box; camera moves live on two
+ * fingers (drag = pan, pinch = zoom) and never reach this listener.
+ */
+interface GameInputListener {
+    fun onTap(x: Float, y: Float)
+    fun onDragStart(x: Float, y: Float)
+    fun onDragUpdate(x0: Float, y0: Float, x1: Float, y1: Float)
+    fun onDragEnd(x0: Float, y0: Float, x1: Float, y1: Float)
+    fun onDragCancel()
+}
+
 /** GLSurfaceView with an orbit / pinch-zoom / two-finger-pan camera. */
 class ZhGlView(context: Context) : GLSurfaceView(context) {
     val renderer = ZhRenderer()
+
+    /**
+     * When non-null, touches are interpreted as game input (tap /
+     * selection drag / two-finger camera) instead of the viewer's
+     * orbit control, and the camera's azimuth/elevation stay wherever
+     * the game put them.
+     */
+    @Volatile
+    var gameInput: GameInputListener? = null
+
+    private var gameDownX = 0f
+    private var gameDownY = 0f
+    private var gameDownTime = 0L
+    private var gameDragging = false
+    private var gameGestureDead = false
 
     private val pointers = HashMap<Int, Pair<Float, Float>>()
     private var lastPinchDistance = 0f
@@ -358,6 +477,8 @@ class ZhGlView(context: Context) : GLSurfaceView(context) {
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
+        val input = gameInput
+        if (input != null) return onGameTouchEvent(e, input)
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 val idx = e.actionIndex
@@ -400,6 +521,85 @@ class ZhGlView(context: Context) : GLSurfaceView(context) {
                     lastMidpoint = null
                 }
                 if (e.actionMasked == MotionEvent.ACTION_CANCEL) pointers.clear()
+            }
+        }
+        return true
+    }
+
+    /** Game-mode touches: tap / one-finger selection drag / two-finger pan+zoom (no orbit). */
+    private fun onGameTouchEvent(e: MotionEvent, input: GameInputListener): Boolean {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                gameDownX = e.x
+                gameDownY = e.y
+                gameDownTime = e.eventTime
+                gameDragging = false
+                gameGestureDead = false
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                // A second finger converts the gesture to camera control;
+                // any selection drag in progress is cancelled.
+                if (gameDragging) {
+                    gameDragging = false
+                    input.onDragCancel()
+                }
+                gameGestureDead = true
+                if (e.pointerCount == 2) {
+                    lastPinchDistance = pinchDistance(e)
+                    lastMidpoint = midpoint(e)
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (e.pointerCount == 2) {
+                    val d = pinchDistance(e)
+                    if (lastPinchDistance > 0f && d > 0f) {
+                        renderer.distance = (renderer.distance * lastPinchDistance / d)
+                            .coerceIn(renderer.minDistance, renderer.maxDistance)
+                    }
+                    lastPinchDistance = d
+                    val mid = midpoint(e)
+                    val prevMid = lastMidpoint
+                    if (prevMid != null) {
+                        panBy(prevMid.first - mid.first, mid.second - prevMid.second)
+                    }
+                    lastMidpoint = mid
+                } else if (e.pointerCount == 1 && !gameGestureDead) {
+                    val dx = e.x - gameDownX
+                    val dy = e.y - gameDownY
+                    if (!gameDragging && dx * dx + dy * dy > 30f * 30f) {
+                        gameDragging = true
+                        input.onDragStart(gameDownX, gameDownY)
+                    }
+                    if (gameDragging) {
+                        input.onDragUpdate(gameDownX, gameDownY, e.x, e.y)
+                    }
+                }
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (e.pointerCount <= 2) {
+                    lastPinchDistance = 0f
+                    lastMidpoint = null
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                when {
+                    gameDragging -> {
+                        gameDragging = false
+                        input.onDragEnd(gameDownX, gameDownY, e.x, e.y)
+                    }
+                    !gameGestureDead && e.eventTime - gameDownTime < 500 ->
+                        input.onTap(e.x, e.y)
+                }
+                gameGestureDead = false
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                if (gameDragging) {
+                    gameDragging = false
+                    input.onDragCancel()
+                }
+                gameGestureDead = false
+                lastPinchDistance = 0f
+                lastMidpoint = null
             }
         }
         return true
