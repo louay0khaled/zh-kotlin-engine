@@ -303,8 +303,10 @@ class ZhRenderer : GLSurfaceView.Renderer {
     }
 
     companion object {
-        private const val VERTEX_SHADER = """
-            #version 300 es
+        // "#version" must be the very first bytes of the shader source:
+        // strict GLSL drivers reject it on any later line, and a raw string
+        // whose content starts on the next line prepends a newline.
+        private val VERTEX_SHADER = """#version 300 es
             layout(location = 0) in vec3 aPos;
             layout(location = 1) in vec3 aNormal;
             layout(location = 2) in vec2 aUv;
@@ -319,10 +321,9 @@ class ZhRenderer : GLSurfaceView.Renderer {
                 vColor = aColor;
                 gl_Position = uMvp * vec4(aPos, 1.0);
             }
-        """
+        """.trimIndent()
 
-        private const val FRAGMENT_SHADER = """
-            #version 300 es
+        private val FRAGMENT_SHADER = """#version 300 es
             precision mediump float;
             uniform sampler2D uTex;
             uniform vec3 uLightDir;
@@ -338,7 +339,7 @@ class ZhRenderer : GLSurfaceView.Renderer {
                 vec4 tex = texture(uTex, vUv);
                 fragColor = vec4(tex.rgb * vColor * shade, 1.0);
             }
-        """
+        """.trimIndent()
     }
 }
 
