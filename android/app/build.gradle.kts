@@ -38,6 +38,10 @@ android {
             // the same zhe.* sources compile for Android unchanged.
             // No copy is kept here — edit the core once, both runtimes move.
             java.srcDirs("src/main/java", "../../src/main/kotlin")
+            // zhe/Main.kt is the JVM CLI harness entry (imports the test/probe
+            // suites from src/test, which are not part of the app) — the app
+            // enters through its own Activity instead.
+            java.exclude("zhe/Main.kt")
         }
     }
 }
