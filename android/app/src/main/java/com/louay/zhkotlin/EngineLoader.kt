@@ -4,6 +4,8 @@ import android.content.ContentResolver
 import android.net.Uri
 import android.provider.DocumentsContract
 import zhe.big.BigArchive
+import zhe.big.BigSource
+import zhe.big.StreamedBigArchive
 import zhe.map.ZhMap
 import zhe.render3d.Animator
 import zhe.render3d.HouseColor
@@ -144,6 +146,19 @@ interface ArchiveSource {
     fun has(basename: String): Boolean
     fun read(basename: String): ByteArray?
     fun describe(): String
+
+    /**
+     * Open the named archive through the engine's unified [BigSource]
+     * surface (slice 11). The default reads the whole file and parses it
+     * in memory — the only route SAF allows, since content streams
+     * cannot seek. Direct-file sources override this to stream the
+     * archive from disk, so a 300 MB Textures.big costs only its index.
+     * Returns null when the file is absent; throws on a malformed one.
+     */
+    fun openArchive(basename: String): BigSource? {
+        val bytes = read(basename) ?: return null
+        return BigArchive.parse(bytes)
+    }
 }
 
 /** Read access to the user-picked SAF tree, indexed by lowercase basename. */
@@ -234,6 +249,12 @@ class FileTree(val root: File, maxDepth: Int = 5) : ArchiveSource {
         val file = files[basename.lowercase()] ?: return null
         return try { file.readBytes() } catch (e: Exception) { null }
     }
+
+    /** Streamed open: only the archive's header + index enter memory. */
+    override fun openArchive(basename: String): BigSource? {
+        val file = files[basename.lowercase()] ?: return null
+        return StreamedBigArchive(file)
+    }
 }
 
 object EngineLoader {
@@ -268,8 +289,10 @@ object EngineLoader {
      * Load every packet the picked folder can support. Each packet is
      * attempted independently: a missing archive or an out-of-memory
      * on a huge one skips that packet with a logged reason instead of
-     * taking the app down (first-prototype memory profile: archives
-     * are held as byte arrays, exactly like the JVM harness).
+     * taking the app down. Memory profile (slice 11): direct-file
+     * sources stream every archive from disk — only headers, indexes
+     * and extracted entries are ever in memory; the SAF fallback still
+     * parses whole byte arrays, the only route content streams allow.
      */
     fun loadFromTree(
         resolver: ContentResolver,
@@ -292,13 +315,12 @@ object EngineLoader {
         // re-reading + re-parsing a second copy is pure memory pressure.
         // Heavy one-shot archives are evicted as soon as their content has
         // been extracted, so the scene build does not hold them all at once.
-        val arcCache = HashMap<String, BigArchive?>()
-        fun arc(basename: String): BigArchive? {
+        val arcCache = HashMap<String, BigSource?>()
+        fun arc(basename: String): BigSource? {
             val key = basename.lowercase()
             if (arcCache.containsKey(key)) return arcCache[key]
-            val bytes = tree.read(basename)
-            val parsed = if (bytes == null) null else try {
-                BigArchive.parse(bytes)
+            val parsed = try {
+                tree.openArchive(basename)
             } catch (e: Exception) {
                 log("$basename: parse failed (${e.message})")
                 null
@@ -307,7 +329,16 @@ object EngineLoader {
             return parsed
         }
         fun evictArc(basename: String) {
-            arcCache.remove(basename.lowercase())
+            // Call sites evict only once the archive's content has been
+            // fully extracted and no other holder remains (see below).
+            val removed = arcCache.remove(basename.lowercase())
+            if (removed is StreamedBigArchive) {
+                try {
+                    removed.close()
+                } catch (_: Exception) {
+                    // Already closed / never opened cleanly — nothing to do.
+                }
+            }
         }
 
         // ---- Radar Van (animated model) ----
@@ -315,7 +346,7 @@ object EngineLoader {
         // NOT in W3DZH.big (verified against the retail indexes). Search
         // the W3D archives in retail layering order (ZH over base).
         try {
-            var modelArc: BigArchive? = null
+            var modelArc: BigSource? = null
             var modelArcName = ""
             var entry: zhe.big.BigEntry? = null
             for (candidate in listOf("W3DZH.big", "W3D.big", "W3DEnglishZH.big")) {
@@ -364,10 +395,10 @@ object EngineLoader {
         try {
             var maps = arc("MapsZH.big")
             var inizh = arc("INIZH.big")
-            val w3dList = mutableListOf<BigArchive>()
+            val w3dList = mutableListOf<BigSource>()
             arc("W3DZH.big")?.let { w3dList += it }
             arc("W3D.big")?.let { w3dList += it }
-            var texArcs = mutableListOf<BigArchive>()
+            var texArcs = mutableListOf<BigSource>()
             for (n in listOf("TexturesZH.big", "TerrainZH.big", "Terrain.big")) arc(n)?.let { texArcs += it }
             val libraries = mutableListOf<TextureLibrary>()
             arc("TexturesZH.big")?.let { libraries += TextureLibrary(it) }
@@ -427,7 +458,7 @@ object EngineLoader {
     }
 
     /** Flatten INIZH.big's .ini entries into [dir] in the out/extract layout TemplateModels expects. */
-    private fun extractIni(inizh: BigArchive, dir: File) {
+    private fun extractIni(inizh: BigSource, dir: File) {
         val existing = dir.listFiles { f -> f.name.endsWith(".ini", ignoreCase = true) }?.size ?: 0
         if (existing >= 100) return
         dir.mkdirs()
