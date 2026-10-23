@@ -99,9 +99,13 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != REQ_TREE || resultCode != RESULT_OK) return
         val uri = data?.data ?: return
-        val flags = data.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        // takePersistableUriPermission accepts only the READ/WRITE mode bits
+        // (0x3). The result intent's flags also carry the 0x40 bit (the grant
+        // being persistable/prefix) — passing it through throws
+        // IllegalArgumentException, so mask down to the mode bits only.
+        val flags = data.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         try {
-            contentResolver.takePersistableUriPermission(uri, flags)
+            if (flags != 0) contentResolver.takePersistableUriPermission(uri, flags)
         } catch (e: SecurityException) {
             // Non-persistable grant: the folder still works this session.
         }
