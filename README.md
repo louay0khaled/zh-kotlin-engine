@@ -1609,6 +1609,95 @@ whole-archive memory, so on SAF the match build can run out of
 memory where the direct-file route fits — the status will name
 the step if it happens.
 
+## Stage 4 — fast start (slice 13)
+
+The owner's verdict on the slice-12 app (2026-10-24): "annoying —
+on the old port I opened the game directly and nothing loaded in
+the background." Slice 12 made him watch a full foreground load —
+terrain bake, a 777-object scene build, the INI database, match
+setup — before PLAY lit up, and its structure did part of that work
+twice: the viewer load and the match load were separate passes, so
+every archive was opened twice, the map was parsed twice, and the
+texture libraries were built twice (on the SAF route the second
+pass re-read whole archives). Slice 13 restructures the start
+around the match and caches the one part that is pure derived data.
+
+**One pass, match first** (`EngineLoader.loadMatch`, a single
+`LoadContext`): archives open once, the map parses once, the INI
+data loads once; the `GameBundle` and the Tundra viewer packet are
+both derived from that single pass — the packet shares the bundle's
+static triangle list. PLAY is enabled the moment the bundle exists.
+The Radar Van packet — viewer-only decoration — no longer blocks
+anything: `MainActivity` builds it in a background thread once the
+load lands (`loadRadarVan`, its own context), and it joins the View
+cycle whenever it finishes, its report lines appended to the pinned
+load report (a generation check drops a stale completion if the
+user re-picked a folder meanwhile).
+
+**The scene cache** (`zhe.render3d.SceneCache`): the static scene —
+baked terrain triangles plus placed-object triangles, with their
+textures — is serialized to `filesDir/scene-cache/
+tundra-static-scene.bin` after the first build and reloaded on
+later launches, skipping the bake and the scene build entirely.
+The texture census behind the design (measured, real Tundra): the
+364,714 static triangles reference only **24 distinct textures,
+3.32M pixels in total** (the 1640×1640 terrain atlas alone is
+2.69M), so the whole derived scene serializes to **53 MB**. A cache
+entry is trusted only when all three checks hold: the format
+version (`FORMAT_VERSION`, bumped whenever a parameter that shapes
+the soup changes), the **source fingerprint** — a SHA-256 over the
+name + declared size + full entry table of every archive the scene
+derives from (MapsZH, INIZH, W3DZH, W3D, TexturesZH, Textures,
+TerrainZH, Terrain), computed from the archives the layered source
+actually opened, streamed archives contributing their index only —
+and the payload's **content hash**, recomputed after load. Counts
+in the header are sanity-capped before any allocation; any
+corruption, truncation, or mismatch loads as null and the scene
+simply rebuilds. The write is atomic (temp file + rename). The
+cache holds render data ONLY: TemplateDb, the heightfield, and the
+GameSession are rebuilt from the real archives on every launch, so
+determinism is structurally untouched — the slice-4 match digest
+(`4c1560ff…`) is unchanged, and the scripted-match digest
+(`b9ca283d…`) is identical across runs.
+
+**Numbers** (JVM, this machine, streamed archives, from the
+`SCENE CACHE PROBE` section of build.sh — the phone's bottleneck is
+the same CPU work, so its ratio should be at least as good):
+
+| phase | before (every launch) | after (cache hit) |
+|---|---|---|
+| parse map | 0.10 s | 0.10 s (still needed: heightfield + sim) |
+| bake terrain | 0.62 s | — skipped |
+| terrain mesh | 0.33 s | — skipped |
+| build scene (777 objects) | 5.03 s | — skipped |
+| **static scene total** | **6.11 s** | **1.16 s load (5.3×)** |
+| first-launch extra | — | cache write 2.01 s, 53 MB |
+
+Every load now ends with the total in the status the owner reads:
+`Ready to play in Xs (cache: hit|miss)`, next to the per-phase
+timings the silent-load fix already narrated.
+
+**Proof**: tests **1030/1030** (26 new for the cache: a full round
+trip over shared-texture / untextured / UV-less triangles with
+texture sharing preserved by identity, byte-identical
+re-serialization, corrupt + truncated + garbage +
+wrong-fingerprint rejection, fingerprint stability and
+order-independence); `probe-src/SceneCacheProbe.kt` repeats the
+round trip over the real scene (364,714 triangles, content hash
+identical) and prints the before/after above; the Android sources
+compile against android-34 with the restructured loader.
+
+**Honest limits**: the FIRST launch still pays the full build
+(now narrated step by step) plus a ~2 s cache write; the win is
+every launch after that. The cache invalidates when any feeding
+archive changes — swapping game files means one slow launch, by
+design. The serialized scene costs 53 MB of app-private storage.
+On the SAF route the fingerprint still requires opening every
+feeding archive (whole-file reads — SAF offers no cheaper
+metadata), though the duplicate second pass is gone there too.
+TemplateDb and the GameSession build are deliberately not cached:
+they are simulation inputs, rebuilt from source data every launch.
+
 ## Honest gaps — what is NOT parsed yet
 
 - **Terrain texture pixels**: the sampling pipeline is implemented

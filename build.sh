@@ -116,3 +116,25 @@ if [ -f "$HOME/workspace/user/files/W3DZH.big" ] && [ -f "$HOME/workspace/user/f
 else
   echo "scene archives missing; scene render skipped"
 fi
+
+echo "================ SCENE CACHE PROBE (stage 4 slice 13: fast start) ================"
+if [ -f "$HOME/workspace/user/files/W3DZH.big" ] && [ -f data/W3D.big ] \
+   && [ -f "$HOME/workspace/user/files/MapsZH_2_7444.big" ] \
+   && [ -f "$HOME/workspace/user/files/INIZH_0_awf8.big" ] \
+   && [ -f data/TexturesZH.big ] && [ -f data/Textures.big ] \
+   && [ -f data/TerrainZH.big ] && [ -f data/Terrain.big ]; then
+  "$KOTLINC" -cp out/stage1.jar probe-src/SceneCacheProbe.kt -include-runtime -d out/scene-cache-probe.jar
+  java -Djava.awt.headless=true -cp out/scene-cache-probe.jar:out/stage1.jar probe.SceneCacheProbeKt \
+    "$HOME/workspace/user/files/MapsZH_2_7444.big" \
+    "$HOME/workspace/user/files/INIZH_0_awf8.big" \
+    out/extract \
+    "$HOME/workspace/user/files/W3DZH.big" \
+    data/W3D.big \
+    data/TexturesZH.big \
+    data/Textures.big \
+    data/TerrainZH.big \
+    data/Terrain.big \
+    out/scene-cache-probe.bin | tee out/scene-cache-probe.txt
+else
+  echo "layered scene archives missing; scene cache probe skipped"
+fi
