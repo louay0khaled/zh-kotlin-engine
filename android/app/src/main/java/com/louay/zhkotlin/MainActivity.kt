@@ -484,6 +484,7 @@ class MainActivity : Activity() {
             }
             var loaded: List<RenderPacket> = emptyList()
             var game: GameBundle? = null
+            var vanSource: ArchiveSource? = null
             try {
                 val zh = folderSource(WHICH_ZH, log)
                 val classic = folderSource(WHICH_CLASSIC, log)
@@ -496,9 +497,28 @@ class MainActivity : Activity() {
                 if (source == null) {
                     log("No game folder available — pick the Zero Hour folder (the Classic folder adds the base-game archives).")
                 } else {
-                    loaded = EngineLoader.loadFrom(source, extractDir, log)
-                    val tundra = loaded.firstOrNull { it.id == "tundra" }
-                    game = EngineLoader.loadGame(source, extractDir, tundra, log)
+                    // Slice 13, "match first": ONE pass builds the shared
+                    // pieces and derives both the playable bundle and the
+                    // Tundra viewer packet (the static scene comes from
+                    // the disk cache when the game files are unchanged).
+                    // PLAY goes live the moment this returns; the Radar
+                    // Van packet (viewer-only) trails in the background.
+                    val result = EngineLoader.loadMatch(
+                        source, extractDir, File(filesDir, "scene-cache"), log
+                    )
+                    game = result.bundle
+                    loaded = listOfNotNull(result.tundraPacket)
+                    vanSource = source
+                    val totalSecs = String.format(
+                        java.util.Locale.US, "%.1f", (System.currentTimeMillis() - startedAt) / 1000.0
+                    )
+                    log(
+                        if (game != null) {
+                            "Ready to play in ${totalSecs}s (cache: ${if (result.cacheHit) "hit" else "miss"})"
+                        } else {
+                            "Load finished in ${totalSecs}s — match unavailable (cache: ${if (result.cacheHit) "hit" else "miss"})"
+                        }
+                    )
                 }
             } catch (e: Exception) {
                 synchronized(lines) { lines += "Load failed: ${e.message}" }
@@ -513,6 +533,39 @@ class MainActivity : Activity() {
                 loadReport = report
                 playButton.isEnabled = game != null
                 applyCurrentPacket()
+                // Off the critical path: the van joins the View cycle
+                // whenever it lands (see startRadarVanLoad).
+                vanSource?.let { startRadarVanLoad(it, generation) }
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
+    /**
+     * Slice 13: the Radar Van is viewer-only decoration, so it loads in
+     * the background AFTER the match is ready — PLAY never waits for
+     * it. On completion its packet joins the View cycle and its report
+     * lines are appended to the (pinned) load report. A completion from
+     * a superseded load (the user re-picked a folder meanwhile) is
+     * dropped by the generation check.
+     */
+    private fun startRadarVanLoad(source: ArchiveSource, generation: Int) {
+        Thread {
+            val vanLines = mutableListOf<String>()
+            val vlog: (String) -> Unit = { line -> synchronized(vanLines) { vanLines += line } }
+            val van = try {
+                EngineLoader.loadRadarVan(source, vlog)
+            } catch (e: Exception) {
+                vlog("Radar Van: FAILED — ${e.message}")
+                null
+            }
+            runOnUiThread {
+                if (generation != loadGeneration) return@runOnUiThread
+                if (van != null) packets = packets + van
+                val extra = synchronized(vanLines) { vanLines.joinToString("\n") }
+                if (extra.isNotEmpty()) {
+                    loadReport = if (loadReport.isEmpty()) extra else loadReport + "\n" + extra
+                }
+                if (van != null || extra.isNotEmpty()) refreshStatusText()
             }
         }.apply { isDaemon = true; start() }
     }
@@ -528,6 +581,12 @@ class MainActivity : Activity() {
         glView.renderer.applyPacket(packet)
         glView.renderer.azimuthDeg = -38f
         modeButton.text = "View: ${packet.label}"
+        refreshStatusText()
+    }
+
+    /** Rebuild the status text: current packet detail + the pinned load report. */
+    private fun refreshStatusText() {
+        val packet = packets.getOrNull(packetIndex) ?: return
         // The load report stays under the view detail permanently — the
         // View button can no longer erase a failure's reason.
         statusView.text = buildString {
