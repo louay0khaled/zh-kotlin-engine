@@ -507,6 +507,28 @@ class Simulation(
     /** Items currently queued at [factory] (diagnostics/tests). */
     fun factoryQueueSize(factory: Entity): Int = factory.factoryQueue.size
 
+    /** The queued production items at [factory], head first (diagnostics/UI layers). */
+    fun factoryQueueItems(factory: Entity): List<SimPlayer.ProductionItem> =
+        factory.factoryQueue.toList()
+
+    /**
+     * Take a hauler out of the supply loop (slice 12): it keeps its
+     * position and health, drops any cargo claim, and stands idle until
+     * ordered again. No-op for entities that are not hauling. This is
+     * the player-facing counterpart of [startSupplyHaul] — the haul
+     * state machine otherwise owns the truck's orders outright.
+     */
+    fun cancelSupplyHaul(truck: Entity) {
+        if (truck.supplyPhase == null) return
+        truck.supplyPhase = null
+        truck.supplyEnRoute = false
+        truck.supplyBoxes = 0
+        truck.supplySourceId = -1
+        truck.supplyCenterId = -1
+        truck.supplyTimer = 0
+        if (truck.alive) truck.order = Order.Idle
+    }
+
     /** Set the rally point for units produced by [factory] (overrides the kernel default). */
     fun setFactoryRallyPoint(factory: Entity, xMilli: Long, yMilli: Long) {
         factory.factoryRallyXMilli = xMilli
