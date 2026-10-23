@@ -24,10 +24,33 @@ import java.io.File
  * at x0.03, ceiling): ticks = ceil(ms * 3 / 100). BuildTime is stored in the
  * INI in seconds, so it goes through milliseconds first.
  */
+/**
+ * The retail logic frame rate — the BASE rate. Every tick-denominated
+ * template value in this file (BuildTime, DelayBetweenShots, dwell
+ * delays, ...) is expressed in ticks at this rate. A [Simulation]
+ * running at another rate (see its `ticksPerSecond` parameter,
+ * slice 10) converts each duration with [rescaleTicks] at the point
+ * it consumes it, so template data itself never changes with rate.
+ */
 const val TICKS_PER_SECOND = 30
 
 /** Milliseconds -> logic ticks, retail-style (x0.03, ceiling). */
 fun msecToTicks(msec: Long): Int = ((msec * 3 + 99) / 100).toInt()
+
+/**
+ * Convert a duration expressed in base ticks ([TICKS_PER_SECOND])
+ * into ticks at [ticksPerSecond]:
+ * ceil(baseTicks * ticksPerSecond / 30) — the same ceiling
+ * philosophy as the retail millisecond conversion above. The rule
+ * is the identity at the base rate for every input (so a 30-tick
+ * sim is bit-identical to the pre-slice-10 kernel) and an exact
+ * doubling at 60. Durations are non-negative by construction
+ * (every parsed INI duration is >= 0).
+ */
+fun rescaleTicks(baseTicks: Int, ticksPerSecond: Int): Int {
+    require(ticksPerSecond > 0) { "ticksPerSecond must be positive, got $ticksPerSecond" }
+    return ((baseTicks.toLong() * ticksPerSecond + (TICKS_PER_SECOND - 1)) / TICKS_PER_SECOND).toInt()
+}
 
 /**
  * Parse an INI real ("60.0", "12.5", "480", "-15") into milli-units exactly,
@@ -80,13 +103,13 @@ data class WeaponStats(
     /** MinimumAttackRange, milli-units. */
     val minRangeMilli: Long,
     val damageType: String,
-    /** DelayBetweenShots converted from milliseconds to ticks (at least 1). */
+    /** DelayBetweenShots converted from milliseconds to base ticks (at least 1); a [Simulation] rescales it to its own rate when consumed. */
     val delayTicks: Int,
     /** WeaponSpeed, milli-units per second (projectile travel). */
     val weaponSpeedMilliPerSec: Long,
     /** ClipSize (0 = infinite). */
     val clipSize: Int,
-    /** ClipReloadTime converted to ticks. */
+    /** ClipReloadTime converted to base ticks; rescaled by a [Simulation] when consumed. */
     val clipReloadTicks: Int,
     /** The weapon's ProjectileObject template name, if the speed was resolved through it (see below). */
     val projectileObjectName: String? = null
@@ -119,9 +142,9 @@ data class ArmorStats(
  */
 data class SupplySpec(
     val maxBoxes: Int,
-    /** SupplyCenterActionDelay, in ticks (one transaction at the center). */
+    /** SupplyCenterActionDelay, in base ticks (one transaction at the center); rescaled by a [Simulation] when consumed. */
     val centerDelayTicks: Int,
-    /** SupplyWarehouseActionDelay, in ticks per box (many small transactions at the source). */
+    /** SupplyWarehouseActionDelay, in base ticks per box (many small transactions at the source); rescaled by a [Simulation] when consumed. */
     val warehouseDelayTicksPerBox: Int
 )
 
@@ -130,7 +153,7 @@ data class ObjectTemplate(
     val name: String,
     val side: String?,
     val buildCost: Int,
-    /** BuildTime converted from seconds to ticks. */
+    /** BuildTime converted from seconds to base ticks; rescaled by a [Simulation] when consumed. */
     val buildTimeTicks: Int,
     /** Body module MaxHealth, milli-units; null when the object has no Body/MaxHealth. */
     val maxHealthMilli: Long?,

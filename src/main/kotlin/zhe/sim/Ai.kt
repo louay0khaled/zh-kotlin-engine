@@ -42,10 +42,16 @@ package zhe.sim
  */
 class SkirmishAi(
     private val sim: Simulation,
-    private val decisionIntervalTicks: Int = DECISION_INTERVAL_TICKS
+    /**
+     * Decision cadence in SIM ticks. The default derives from
+     * [DECISION_INTERVAL_TICKS] (a base-rate value) rescaled to the
+     * sim's rate, so decisions happen every 0.5 s of game time at any
+     * rate; an explicitly passed value is taken verbatim in sim ticks.
+     */
+    private val decisionIntervalTicks: Int = DECISION_INTERVAL_TICKS * sim.ticksPerSecond / TICKS_PER_SECOND
 ) {
     companion object {
-        /** Decisions are taken every this many ticks. */
+        /** Decisions are taken every this many BASE ticks (0.5 s at the retail rate). */
         const val DECISION_INTERVAL_TICKS = 15
 
         /** Haulers (supply trucks / Chinooks / Workers) each AI keeps alive. */

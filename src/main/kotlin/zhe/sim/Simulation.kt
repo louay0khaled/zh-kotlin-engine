@@ -3,7 +3,7 @@ package zhe.sim
 import java.security.MessageDigest
 import kotlin.math.abs
 
-/** Minimum ticks between two (re)plans of one entity (goal-change and dynamic replans). */
+/** Minimum BASE ticks between two (re)plans of one entity (goal-change and dynamic replans); rescaled to the sim's rate. */
 private const val REPLAN_MIN_TICKS = 10
 
 /** How far (in cells) a blocked goal may be adjusted to a passable neighbour cell. */
@@ -24,12 +24,32 @@ private const val RALLY_STANDOFF_MILLI = 25_000L
  * order, nearest-target ties broken by lower id, no wall-clock, no RNG.
  * Running the same scripted scenario twice yields the same [digest].
  *
- * Tick structure (30 ticks/sec — the retail logic frame rate; see
- * [TICKS_PER_SECOND] and the REA duration-conversion proof):
+ * Tick structure (one step = 1/[ticksPerSecond] of a second; the
+ * default rate is the retail logic frame rate — see [TICKS_PER_SECOND]
+ * and the REA duration-conversion proof):
  *   1. production queues advance; finished units spawn
  *   2. entities in id order: cooldowns, target acquisition, fire, movement
  *   3. projectiles in id order: travel, arrival, damage, death
  *   4. separation pass over mobile combatants (pairs in id order)
+ *
+ * Slice 10: the logic rate is a constructor parameter
+ * ([ticksPerSecond], 30 by default, 60 = the Generals Online patch
+ * rate). Template durations are stored in base ticks and converted
+ * with [rescaleTicks] exactly where the kernel consumes them
+ * (production queues, weapon cooldowns, supply dwells, the replan
+ * throttle); per-second speeds (locomotor, projectile) integrate
+ * against the sim's own rate via the existing remainder accumulators.
+ * One mechanism has no duration to rescale: the separation pass
+ * applies a fixed geometric correction per application, so its
+ * CADENCE is normalized instead (once per base-rate step — see
+ * [separationIntervalTicks]); without that, a 60-rate match measurably
+ * ran ~40% fast in game seconds, with it the same match lands within
+ * ~5% of the 30-rate duration (probe-src/TickRateProbe.kt).
+ * A scenario therefore plays out over the same number of SECONDS at
+ * any rate — only the step granularity changes. Spatial quantities
+ * (damage, radii, ranges, costs) are never rescaled. At the default
+ * rate every conversion is the identity, so 30-tick behaviour (and
+ * the AI-vs-AI match digest) is bit-identical to slices 1–9.
  *
  * Slice 3: armed statics (a PRIMARY weapon in the
  * template) acquire targets and fire with the same cooldown/damage/armor
@@ -271,8 +291,45 @@ class Simulation(
      * Empty (the default) disables factory production; the slice-1
      * player-home production ([orderProduction]) is unaffected.
      */
-    val factoryProducts: Map<String, List<ObjectTemplate>> = emptyMap()
+    val factoryProducts: Map<String, List<ObjectTemplate>> = emptyMap(),
+    /**
+     * Simulation logic rate in steps per second (slice 10).
+     * [TICKS_PER_SECOND] (30, the retail rate) by default; 60 runs a
+     * scenario the way the Generals Online 60 FPS patch runs retail:
+     * twice the logic steps with every per-step duration rescaled
+     * (see [rescaleTicks] and [durationTicks]). Rates are plain
+     * integers — nothing in the kernel special-cases 30 or 60 — but
+     * only 30 and 60 are acceptance-tested (see TickRateTests).
+     */
+    val ticksPerSecond: Int = TICKS_PER_SECOND
 ) {
+    init {
+        require(ticksPerSecond > 0) { "ticksPerSecond must be positive, got $ticksPerSecond" }
+    }
+
+    /**
+     * A duration stored in base ticks ([TICKS_PER_SECOND]) expressed
+     * in this sim's ticks. Identity at the retail rate; the ONLY
+     * conversion the kernel applies to template durations, used at
+     * every point a duration enters a live counter.
+     */
+    internal fun durationTicks(baseTicks: Int): Int = rescaleTicks(baseTicks, ticksPerSecond)
+
+    /** Replan throttle in this sim's ticks ([REPLAN_MIN_TICKS] is a base-rate value). */
+    private val replanMinTicks: Int = durationTicks(REPLAN_MIN_TICKS)
+
+    /**
+     * Separation cadence in sim ticks: the pass applies a fixed
+     * geometric correction (push overlapping pairs fully apart) with
+     * no time constant of its own, so running it every tick at a
+     * finer rate would double the correction speed per second. It
+     * therefore runs once per base-rate step (every tick at 30,
+     * every 2nd tick at 60), keeping corrections per second constant
+     * across rates — at the default rate this is exactly the
+     * pre-slice-10 behaviour.
+     */
+    private val separationIntervalTicks: Int = maxOf(1, ticksPerSecond / TICKS_PER_SECOND)
+
     /**
      * Ground passability for pathfinding; null keeps the slice-1
      * straight-line movement. The sim owns its passability state: the
@@ -442,7 +499,7 @@ class Simulation(
             return false
         }
         player.cash -= template.buildCost
-        factory.factoryQueue.addLast(SimPlayer.ProductionItem(template, template.buildTimeTicks))
+        factory.factoryQueue.addLast(SimPlayer.ProductionItem(template, durationTicks(template.buildTimeTicks)))
         _events += SimEvent.FactoryProduceStart(tick, factory.id, player.id, template.name, template.buildCost)
         return true
     }
@@ -521,7 +578,7 @@ class Simulation(
             return false
         }
         player.cash -= template.buildCost
-        player.queue.addLast(SimPlayer.ProductionItem(template, template.buildTimeTicks))
+        player.queue.addLast(SimPlayer.ProductionItem(template, durationTicks(template.buildTimeTicks)))
         _events += SimEvent.ProduceStart(tick, player.id, template.name, template.buildCost)
         return true
     }
@@ -604,12 +661,12 @@ class Simulation(
                     e.shotsInClip++
                     if (e.shotsInClip >= weapon.clipSize) {
                         e.shotsInClip = 0
-                        e.cooldownTicks = maxOf(weapon.clipReloadTicks, weapon.delayTicks)
+                        e.cooldownTicks = durationTicks(maxOf(weapon.clipReloadTicks, weapon.delayTicks))
                     } else {
-                        e.cooldownTicks = weapon.delayTicks
+                        e.cooldownTicks = durationTicks(weapon.delayTicks)
                     }
                 } else {
-                    e.cooldownTicks = weapon.delayTicks
+                    e.cooldownTicks = durationTicks(weapon.delayTicks)
                 }
             }
 
@@ -665,8 +722,8 @@ class Simulation(
             val dy = t.yMilli - p.yMilli
             val dist = isqrt(dx * dx + dy * dy)
             p.speedRemainder += p.weapon.weaponSpeedMilliPerSec
-            val stepMilli = p.speedRemainder / TICKS_PER_SECOND
-            p.speedRemainder %= TICKS_PER_SECOND
+            val stepMilli = p.speedRemainder / ticksPerSecond
+            p.speedRemainder %= ticksPerSecond
             if (dist <= maxOf(stepMilli, 1L)) {
                 // Arrival at the target: full PrimaryDamage through its
                 // armor, then splash around the impact point (slice 2).
@@ -696,6 +753,7 @@ class Simulation(
 
         // ---- 4. separation (mobile combatants, pairs in id order) ----
         val mobiles = _entities.filter { it.alive && it.combatant && !it.isStatic }
+        if (tick % separationIntervalTicks == 0)
         for (i in mobiles.indices) {
             for (j in i + 1 until mobiles.size) {
                 val a = mobiles[i]
@@ -833,8 +891,8 @@ class Simulation(
         val dy = gy - e.yMilli
         val dist = isqrt(dx * dx + dy * dy)
         e.moveRemainder += e.template.speedMilliPerSec
-        val stepMilli = e.moveRemainder / TICKS_PER_SECOND
-        e.moveRemainder %= TICKS_PER_SECOND
+        val stepMilli = e.moveRemainder / ticksPerSecond
+        e.moveRemainder %= ticksPerSecond
         if (dist <= stepMilli) {
             e.xMilli = gx; e.yMilli = gy
             e.zMilli = world?.groundHeightMilliAt(gx, gy) ?: e.zMilli
@@ -928,7 +986,7 @@ class Simulation(
                 } else if (e.order == Order.Idle) {
                     e.supplyEnRoute = false
                     e.supplyPhase = SupplyPhase.LOADING
-                    e.supplyTimer = spec.maxBoxes * spec.warehouseDelayTicksPerBox
+                    e.supplyTimer = durationTicks(spec.maxBoxes * spec.warehouseDelayTicksPerBox)
                 }
             }
             SupplyPhase.LOADING -> {
@@ -943,7 +1001,7 @@ class Simulation(
                 if (e.supplyEnRoute && e.order == Order.Idle) {
                     e.supplyEnRoute = false
                     e.supplyPhase = SupplyPhase.UNLOADING
-                    e.supplyTimer = spec.centerDelayTicks
+                    e.supplyTimer = durationTicks(spec.centerDelayTicks)
                 }
             }
             SupplyPhase.UNLOADING -> {
@@ -990,7 +1048,7 @@ class Simulation(
         val goalCell = grid.cellOf(gx, gy)
         val orderChanged = e.plannedOrder != e.order
         val needsPlan = orderChanged || e.pathPoints == null || e.planGoalCell != goalCell
-        if (needsPlan && (orderChanged || tick - e.lastPlanTick >= REPLAN_MIN_TICKS)) {
+        if (needsPlan && (orderChanged || tick - e.lastPlanTick >= replanMinTicks)) {
             e.lastPlanTick = tick
             if (!planPath(e, gx, gy, grid, goalCell)) {
                 if (destinationGoal) {
@@ -1006,7 +1064,7 @@ class Simulation(
         // treats every occupied cell as blocked (throttled; failure
         // keeps the current plan — the obstacle may move).
         val pts = e.pathPoints ?: return true // plan ended in the goal cell already
-        if (e.pathIndex < pts.size && tick - e.lastDynamicReplanTick >= REPLAN_MIN_TICKS) {
+        if (e.pathIndex < pts.size && tick - e.lastDynamicReplanTick >= replanMinTicks) {
             val (wx, wy) = pts[e.pathIndex]
             if (segmentBlockedByOtherEntity(e, wx, wy)) {
                 e.lastDynamicReplanTick = tick
