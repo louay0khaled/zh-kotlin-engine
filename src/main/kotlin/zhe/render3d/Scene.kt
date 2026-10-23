@@ -1,6 +1,6 @@
 package zhe.render3d
 
-import zhe.big.BigArchive
+import zhe.big.BigSource
 import zhe.dds.DdsImage
 import zhe.ini.IniBlock
 import zhe.ini.IniParser
@@ -161,8 +161,8 @@ class TerrainHeightfield(
  * basename/stem scan), archives consulted in the order given.
  */
 class TerrainTextureSet(
-    private val archives: List<BigArchive>,
-    inizh: BigArchive
+    private val archives: List<BigSource>,
+    inizh: BigSource
 ) {
     /** Terrain.ini class name -> (Texture file, semantic Class). */
     private val terrainIni = LinkedHashMap<String, Pair<String?, String?>>()
@@ -198,7 +198,7 @@ class TerrainTextureSet(
         if (texCache.containsKey(key)) return texCache[key]
         val base = baseName(fileName)
         val stem = base.substringBeforeLast('.')
-        var hit: Pair<BigArchive, zhe.big.BigEntry>? = null
+        var hit: Pair<BigSource, zhe.big.BigEntry>? = null
         for (arc in archives) {
             val candidates = ArrayList<String>()
             for (prefix in listOf("Art\\Textures\\", "Art\\Terrain\\")) candidates += prefix + base
@@ -829,7 +829,7 @@ object SceneBuilder {
         path.replace('/', '\\').substringAfterLast('\\')
 
     /** Locate a model's entry bytes in the W3D archive (canonical Art\W3D path, then a basename scan). */
-    fun findModelBytes(w3d: BigArchive, modelName: String): Pair<String, ByteArray>? {
+    fun findModelBytes(w3d: BigSource, modelName: String): Pair<String, ByteArray>? {
         val fileName = if (modelName.lowercase().endsWith(".w3d")) modelName else "$modelName.W3D"
         w3d.extract("Art\\W3D\\$fileName")?.let { return "Art\\W3D\\$fileName" to it }
         val e = w3d.entries.firstOrNull { baseName(it.name).equals(fileName, ignoreCase = true) } ?: return null
@@ -842,7 +842,7 @@ object SceneBuilder {
         heightfield: TerrainHeightfield,
         terrainTris: List<RenderTri>,
         models: TemplateModels,
-        w3dArchive: BigArchive,
+        w3dArchive: BigSource,
         libraries: List<TextureLibrary>
     ): SceneResult = build(map, heightfield, terrainTris, models, listOf(w3dArchive), libraries)
 
@@ -862,7 +862,7 @@ object SceneBuilder {
         heightfield: TerrainHeightfield,
         terrainTris: List<RenderTri>,
         models: TemplateModels,
-        w3dArchives: List<BigArchive>,
+        w3dArchives: List<BigSource>,
         libraries: List<TextureLibrary>
     ): SceneResult {
         val out = ArrayList<RenderTri>(terrainTris)

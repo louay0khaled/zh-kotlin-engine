@@ -1,6 +1,6 @@
 package zhe.render3d
 
-import zhe.big.BigArchive
+import zhe.big.BigSource
 import zhe.dds.DdsImage
 import zhe.io.FormatException
 import zhe.map.TgaImage
@@ -65,7 +65,7 @@ class RenderTexture(val width: Int, val height: Int, val argb: IntArray) {
  * also feed the stage-2 map pipeline, whose convention is pinned by
  * the game's own map previews and must not change.
  */
-class TextureLibrary(private val archive: BigArchive) {
+class TextureLibrary(private val archive: BigSource) {
     private val cache = mutableMapOf<String, RenderTexture?>()
 
     /** Basename (no directory) of every entry, for diagnostics/coverage. */
