@@ -132,8 +132,22 @@ object ModelTriangles {
     }
 }
 
+/**
+ * Read access to the game's archives by lowercase basename, however they
+ * are reached — a user-picked SAF tree or direct files (the owner's
+ * all-files-access mode). The packets below consume only this surface.
+ */
+interface ArchiveSource {
+    val fileCount: Int
+    val bigCount: Int
+    fun bigNames(): List<String>
+    fun has(basename: String): Boolean
+    fun read(basename: String): ByteArray?
+    fun describe(): String
+}
+
 /** Read access to the user-picked SAF tree, indexed by lowercase basename. */
-class SafTree(private val resolver: ContentResolver, private val treeUri: Uri) {
+class SafTree(private val resolver: ContentResolver, private val treeUri: Uri) : ArchiveSource {
     val files: Map<String, Uri>
 
     init {
@@ -168,11 +182,57 @@ class SafTree(private val resolver: ContentResolver, private val treeUri: Uri) {
         }
     }
 
-    fun has(basename: String): Boolean = files.containsKey(basename.lowercase())
+    override val fileCount: Int get() = files.size
+    override val bigCount: Int get() = files.keys.count { it.endsWith(".big") }
+    override fun bigNames(): List<String> = files.keys.filter { it.endsWith(".big") }.sorted()
+    override fun describe(): String = "SAF folder"
 
-    fun read(basename: String): ByteArray? {
+    override fun has(basename: String): Boolean = files.containsKey(basename.lowercase())
+
+    override fun read(basename: String): ByteArray? {
         val uri = files[basename.lowercase()] ?: return null
         return resolver.openInputStream(uri)?.use { it.readBytes() }
+    }
+}
+
+/**
+ * Direct-file access (all-files permission): walks [root] recursively and
+ * indexes every file by lowercase basename — the same merge semantics as
+ * the SAF walk, so a game folder whose base-game archives live in a
+ * subfolder (e.g. "zero hour/ZH_Generals") resolves in one scan.
+ */
+class FileTree(val root: File, maxDepth: Int = 5) : ArchiveSource {
+    val files: Map<String, File>
+
+    init {
+        val found = LinkedHashMap<String, File>()
+        val stack = ArrayDeque<Pair<File, Int>>()
+        stack.add(root to 0)
+        while (stack.isNotEmpty()) {
+            val (dir, depth) = stack.removeLast()
+            val children = dir.listFiles() ?: continue
+            for (child in children) {
+                if (found.size > 20000) break
+                if (child.isDirectory) {
+                    if (depth < maxDepth && !child.name.startsWith(".")) stack.add(child to depth + 1)
+                } else {
+                    found.putIfAbsent(child.name.lowercase(), child)
+                }
+            }
+        }
+        files = found
+    }
+
+    override val fileCount: Int get() = files.size
+    override val bigCount: Int get() = files.keys.count { it.endsWith(".big") }
+    override fun bigNames(): List<String> = files.keys.filter { it.endsWith(".big") }.sorted()
+    override fun describe(): String = "Files under ${root.absolutePath}"
+
+    override fun has(basename: String): Boolean = files.containsKey(basename.lowercase())
+
+    override fun read(basename: String): ByteArray? {
+        val file = files[basename.lowercase()] ?: return null
+        return try { file.readBytes() } catch (e: Exception) { null }
     }
 }
 
@@ -216,9 +276,15 @@ object EngineLoader {
         treeUri: Uri,
         iniExtractDir: File,
         log: (String) -> Unit
+    ): List<RenderPacket> = loadFrom(SafTree(resolver, treeUri), iniExtractDir, log)
+
+    fun loadFrom(
+        source: ArchiveSource,
+        iniExtractDir: File,
+        log: (String) -> Unit
     ): List<RenderPacket> {
-        val tree = SafTree(resolver, treeUri)
-        log("Folder scan: ${tree.files.size} files")
+        val tree = source
+        log("Scan: ${source.describe()} — ${source.fileCount} files, ${source.bigCount} .big: ${source.bigNames().joinToString(", ")}")
         val packets = mutableListOf<RenderPacket>()
 
         fun arc(basename: String): BigArchive? {
@@ -264,7 +330,7 @@ object EngineLoader {
                     log("UVRadarVan.w3d not found inside W3DZH.big")
                 }
             } else {
-                log("Radar Van needs W3DZH.big + TexturesZH.big (found: ${tree.files.keys.count { it.endsWith(".big") }} .big files)")
+                log("Radar Van needs W3DZH.big + TexturesZH.big (found: ${tree.bigCount} .big files)")
             }
         } catch (e: OutOfMemoryError) {
             log("Radar Van skipped: out of memory loading its archives")
