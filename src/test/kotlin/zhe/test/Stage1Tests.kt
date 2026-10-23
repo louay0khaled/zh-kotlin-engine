@@ -67,6 +67,8 @@ object Check {
 fun runAllTests() {
     println("== BIG archive reader ==")
     testBig()
+    println("== BIG streaming reader (slice 11) ==")
+    testStreamedBig()
     println("== INI parser ==")
     testIni()
     println("== W3D parser ==")
@@ -81,6 +83,8 @@ fun runAllTests() {
     testTga()
     println("== SIM kernel (stage 3) ==")
     testSim()
+    println("== SIM tick rate 30/60 (stage 4 slice 10) ==")
+    testTickRate()
     println("== AUDIO core (stage 4) ==")
     testAudio()
     println("== RENDER3D core (stage 4 slice 6) ==")
