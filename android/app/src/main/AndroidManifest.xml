@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- OpenGL ES 3.0: VAOs + NPOT textures with mipmaps/repeat (the
+         engine's terrain atlases are 1640x1640, not power-of-two).
+         minSdk 26 (Android 8.0) hardware supports ES 3.0 essentially
+         universally, so 2.0 compatibility would buy nothing real. -->
+    <uses-feature
+        android:glEsVersion="0x00030000"
+        android:required="true" />
+
+    <!-- Deliberately NO permissions: no INTERNET, no storage permission.
+         Game data is reached only through the user-picked SAF tree. -->
+    <application
+        android:label="ZH Kotlin Engine"
+        android:largeHeap="true"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
