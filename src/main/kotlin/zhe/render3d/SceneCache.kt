@@ -1,0 +1,281 @@
+package zhe.render3d
+
+import zhe.big.BigSource
+import zhe.w3d.Vec3
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.security.MessageDigest
+import java.util.IdentityHashMap
+
+/**
+ * On-disk cache for a built static scene (slice 13, "fast start"): the
+ * baked terrain triangles plus the placed-object triangles of one map,
+ * serialized once and reloaded on later launches so the expensive
+ * phases — terrain bake, W3D extraction, texture decode — are skipped
+ * entirely.
+ *
+ * This is DERIVED RENDER DATA ONLY. It never contains simulation state,
+ * and the simulation is always rebuilt from the real archives, so the
+ * cache cannot affect determinism. A cache entry is trusted only when
+ * ALL of these hold:
+ *  - the magic + [FORMAT_VERSION] match (bump the version whenever a
+ *    build parameter that shapes the soup changes — pixelsPerCell, the
+ *    scene builder rules, this format),
+ *  - the source fingerprint matches the archives actually opened for
+ *    the scene (see [sourceFingerprint]: any changed/added/removed
+ *    game file invalidates),
+ *  - the payload's content hash matches the header (any corruption,
+ *    truncation, or absurd count rejects the whole entry).
+ *
+ * Any failure returns null from [load] and the caller rebuilds —
+ * silently and safely. Writes are atomic: a temp file in the same
+ * directory, then a rename over the target.
+ */
+object SceneCache {
+
+    const val FORMAT_VERSION = 1
+
+    private val MAGIC = byteArrayOf(0x5A, 0x48, 0x53, 0x43) // "ZHSC"
+
+    // Load-side sanity caps: a corrupt header must be rejected BEFORE
+    // it can drive a huge allocation.
+    private const val MAX_TEXTURES = 8192
+    private const val MAX_TEXTURE_DIM = 16384
+    private const val MAX_TEXTURE_PIXELS = 1 shl 26 // 67M px per texture
+    private const val MAX_TOTAL_PIXELS = 300_000_000L
+    private const val MAX_TRIANGLES = 8_000_000
+
+    /** A cacheable static scene: the triangle soup plus the two census
+     *  numbers the status report shows (placed objects, terrain share). */
+    class Data(
+        val triangles: List<RenderTri>,
+        val terrainTriangleCount: Int,
+        val placedCount: Int
+    )
+
+    /**
+     * Fingerprint of the archives a scene is derived from: for each
+     * archive, its name, declared size, and a digest of its full entry
+     * table (entry names/offsets/sizes). Computed from the indexes
+     * only — streamed archives pay nothing but their index reads.
+     * Order-independent (archives are sorted by name first).
+     */
+    fun sourceFingerprint(archives: List<Pair<String, BigSource>>): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        fun put(s: String) = md.update(s.toByteArray(Charsets.UTF_8))
+        fun putLong(v: Long) {
+            for (i in 7 downTo 0) md.update((v shr (8 * i)).toByte())
+        }
+        for ((name, src) in archives.sortedBy { it.first.lowercase() }) {
+            put(name.lowercase()); putLong(src.declaredSize); putLong(src.entries.size.toLong())
+            for (e in src.entries) {
+                put(e.name); putLong(e.offset); putLong(e.size)
+            }
+        }
+        return md.digest().toHex()
+    }
+
+    /**
+     * Content hash of a [Data]: every triangle field (positions,
+     * normals, UVs, colors, tint) and every texture pixel, with
+     * textures identified by CONTENT (a digest of their own), so the
+     * hash is comparable before and after a serialize/load round trip
+     * even though the loaded textures are different instances.
+     */
+    fun contentHash(data: Data): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(8)
+        fun putInt(v: Int) {
+            buf[0] = (v shr 24).toByte(); buf[1] = (v shr 16).toByte()
+            buf[2] = (v shr 8).toByte(); buf[3] = v.toByte()
+            md.update(buf, 0, 4)
+        }
+        fun putFloat(f: Float) = putInt(f.toRawBits())
+        fun putVec(v: Vec3) { putFloat(v.x); putFloat(v.y); putFloat(v.z) }
+
+        val textureDigests = IdentityHashMap<RenderTexture, ByteArray>()
+        fun textureDigest(tex: RenderTexture): ByteArray = textureDigests.getOrPut(tex) {
+            val tmd = MessageDigest.getInstance("SHA-256")
+            val b = ByteArray(4)
+            fun tInt(v: Int) {
+                b[0] = (v shr 24).toByte(); b[1] = (v shr 16).toByte()
+                b[2] = (v shr 8).toByte(); b[3] = v.toByte()
+                tmd.update(b, 0, 4)
+            }
+            tInt(tex.width); tInt(tex.height)
+            for (px in tex.argb) tInt(px)
+            tmd.digest()
+        }
+
+        putInt(data.terrainTriangleCount); putInt(data.placedCount); putInt(data.triangles.size)
+        for (tri in data.triangles) {
+            putVec(tri.p0); putVec(tri.p1); putVec(tri.p2)
+            putVec(tri.n0); putVec(tri.n1); putVec(tri.n2)
+            val uv = tri.uv
+            if (uv == null) {
+                putInt(-1)
+            } else {
+                putInt(uv.size)
+                for (f in uv) putFloat(f)
+            }
+            val tex = tri.texture
+            if (tex == null) putInt(-1) else { putInt(1); md.update(textureDigest(tex)) }
+            putInt(tri.flatColor); putInt(tri.tint)
+        }
+        return md.digest().toHex()
+    }
+
+    /**
+     * Serialize [data] to [file] under [fingerprint], atomically: the
+     * bytes land in "<name>.tmp" first and are renamed over the target,
+     * so a killed write never leaves a half-valid cache behind.
+     * Throws on I/O failure or an unserializable texture — the caller
+     * logs it and continues without a cache.
+     */
+    fun save(file: File, fingerprint: String, data: Data) {
+        val table = textureTable(data.triangles)
+        for (tex in table) {
+            require(tex.argb.size == tex.width * tex.height) {
+                "texture ${tex.width}x${tex.height} has ${tex.argb.size} pixels — not serializable"
+            }
+        }
+        val hash = contentHash(data)
+        file.parentFile?.mkdirs()
+        val tmp = File(file.parentFile, file.name + ".tmp")
+        DataOutputStream(BufferedOutputStream(FileOutputStream(tmp))).use { out ->
+            out.write(MAGIC)
+            out.writeInt(FORMAT_VERSION)
+            out.writeUTF(fingerprint)
+            out.writeUTF(hash)
+            out.writeInt(data.terrainTriangleCount)
+            out.writeInt(data.placedCount)
+            out.writeInt(table.size)
+            for (tex in table) {
+                out.writeInt(tex.width)
+                out.writeInt(tex.height)
+                out.writeInt(tex.argb.size)
+                for (px in tex.argb) out.writeInt(px)
+            }
+            out.writeInt(data.triangles.size)
+            val index = IdentityHashMap<RenderTexture, Int>()
+            table.forEachIndexed { i, tex -> index[tex] = i }
+            for (tri in data.triangles) {
+                writeVec(out, tri.p0); writeVec(out, tri.p1); writeVec(out, tri.p2)
+                writeVec(out, tri.n0); writeVec(out, tri.n1); writeVec(out, tri.n2)
+                val uv = tri.uv
+                out.writeByte((if (uv != null) 1 else 0) or (if (tri.texture != null) 2 else 0))
+                if (uv != null) for (f in uv) out.writeFloat(f)
+                if (tri.texture != null) out.writeInt(index[tri.texture]!!)
+                out.writeInt(tri.flatColor)
+                out.writeInt(tri.tint)
+            }
+        }
+        if (!tmp.renameTo(file)) {
+            // POSIX rename replaces atomically; some filesystems refuse
+            // to overwrite — fall back to delete + rename, and if that
+            // also fails, drop the temp and say so.
+            file.delete()
+            if (!tmp.renameTo(file)) {
+                tmp.delete()
+                throw java.io.IOException("could not move cache into place: ${file.absolutePath}")
+            }
+        }
+    }
+
+    /**
+     * Load a cache written by [save]. Returns null on ANY problem —
+     * absent file, wrong magic/version, fingerprint mismatch, corrupt
+     * or absurd payload, content-hash mismatch. Never throws.
+     */
+    fun load(file: File, expectedFingerprint: String): Data? {
+        if (!file.isFile) return null
+        return try {
+            DataInputStream(BufferedInputStream(FileInputStream(file))).use { inp ->
+                val magic = ByteArray(MAGIC.size)
+                inp.readFully(magic)
+                if (!magic.contentEquals(MAGIC)) return null
+                if (inp.readInt() != FORMAT_VERSION) return null
+                if (inp.readUTF() != expectedFingerprint) return null
+                val expectedHash = inp.readUTF()
+                val terrainTriangleCount = inp.readInt()
+                val placedCount = inp.readInt()
+                if (terrainTriangleCount < 0 || placedCount < 0) return null
+
+                val textureCount = inp.readInt()
+                if (textureCount < 0 || textureCount > MAX_TEXTURES) return null
+                val textures = ArrayList<RenderTexture>(textureCount)
+                var totalPixels = 0L
+                repeat(textureCount) {
+                    val w = inp.readInt()
+                    val h = inp.readInt()
+                    val count = inp.readInt()
+                    if (w < 0 || w > MAX_TEXTURE_DIM || h < 0 || h > MAX_TEXTURE_DIM) return null
+                    if (count != w * h || count > MAX_TEXTURE_PIXELS) return null
+                    totalPixels += count
+                    if (totalPixels > MAX_TOTAL_PIXELS) return null
+                    val argb = IntArray(count)
+                    for (i in 0 until count) argb[i] = inp.readInt()
+                    textures += RenderTexture(w, h, argb)
+                }
+
+                val triCount = inp.readInt()
+                if (triCount < 0 || triCount > MAX_TRIANGLES) return null
+                if (terrainTriangleCount > triCount) return null
+                val tris = ArrayList<RenderTri>(triCount)
+                repeat(triCount) {
+                    val p0 = readVec(inp); val p1 = readVec(inp); val p2 = readVec(inp)
+                    val n0 = readVec(inp); val n1 = readVec(inp); val n2 = readVec(inp)
+                    val flags = inp.readByte().toInt()
+                    if (flags and 0xFC != 0) return null
+                    val uv = if (flags and 1 != 0) FloatArray(6) { inp.readFloat() } else null
+                    val texture = if (flags and 2 != 0) {
+                        val idx = inp.readInt()
+                        if (idx < 0 || idx >= textures.size) return null
+                        textures[idx]
+                    } else null
+                    val flatColor = inp.readInt()
+                    val tint = inp.readInt()
+                    tris += RenderTri(p0, p1, p2, n0, n1, n2, uv, texture, flatColor, tint)
+                }
+                if (inp.read() != -1) return null // trailing garbage
+                val data = Data(tris, terrainTriangleCount, placedCount)
+                if (contentHash(data) != expectedHash) return null
+                data
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** Distinct textures referenced by [tris], in first-appearance order. */
+    private fun textureTable(tris: List<RenderTri>): List<RenderTexture> {
+        val seen = IdentityHashMap<RenderTexture, Boolean>()
+        val table = ArrayList<RenderTexture>()
+        for (tri in tris) {
+            val tex = tri.texture ?: continue
+            if (seen.put(tex, true) == null) table += tex
+        }
+        return table
+    }
+
+    private fun writeVec(out: DataOutputStream, v: Vec3) {
+        out.writeFloat(v.x); out.writeFloat(v.y); out.writeFloat(v.z)
+    }
+
+    private fun readVec(inp: DataInputStream): Vec3 =
+        Vec3(inp.readFloat(), inp.readFloat(), inp.readFloat())
+
+    private fun ByteArray.toHex(): String {
+        val sb = StringBuilder(size * 2)
+        for (b in this) {
+            val v = b.toInt() and 0xFF
+            sb.append(Character.forDigit(v shr 4, 16)).append(Character.forDigit(v and 0xF, 16))
+        }
+        return sb.toString()
+    }
+}
