@@ -95,6 +95,8 @@ fun runAllTests() {
     testAnim()
     println("== GAME SESSION (stage 4 slice 12) ==")
     testGame()
+    println("== SCENE CACHE (stage 4 slice 13) ==")
+    testSceneCache()
     if (!Check.summary()) exitProcess(1)
 }
 
