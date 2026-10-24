@@ -3,6 +3,7 @@ package zhe.render3d
 import zhe.big.BigSource
 import zhe.dds.DdsImage
 import zhe.ini.IniBlock
+import zhe.ini.IniDocument
 import zhe.ini.IniParser
 import zhe.io.FormatException
 import zhe.map.BlendTileData
@@ -103,16 +104,35 @@ class TerrainHeightfield(
      * textured render: atlas row 0 (v = 0) is the map's NORTH edge, so a
      * cell's north corners take the smaller v.
      */
-    fun buildTriangles(atlas: RenderTexture): List<RenderTri> {
+    /**
+     * Builds the terrain triangles. With [pixelsPerCell] > 0 the UVs
+     * address a guttered atlas baked with the same layout (see
+     * [TerrainBaker.bake]): cell (x, y)'s texels start at
+     * (x*stride + gutter, ...) with stride = pixelsPerCell + 2*gutter.
+     * The default (0) keeps the legacy whole-atlas fraction mapping
+     * for unguttered atlases.
+     */
+    fun buildTriangles(atlas: RenderTexture, pixelsPerCell: Int = 0, gutter: Int = 0): List<RenderTri> {
         val out = ArrayList<RenderTri>(triangleCount)
         val w = width.toFloat()
         val h = height.toFloat()
+        val stride = pixelsPerCell + 2 * gutter
         for (y in 0 until height - 1) {
             for (x in 0 until width - 1) {
                 val pSW = vertex(x, y); val pSE = vertex(x + 1, y); val pNE = vertex(x + 1, y + 1); val pNW = vertex(x, y + 1)
                 val nSW = vertexNormal(x, y); val nSE = vertexNormal(x + 1, y); val nNE = vertexNormal(x + 1, y + 1); val nNW = vertexNormal(x, y + 1)
-                val u0 = x / w; val u1 = (x + 1) / w
-                val vSouth = (height - y) / h; val vNorth = (height - 1 - y) / h
+                val u0: Float; val u1: Float; val vSouth: Float; val vNorth: Float
+                if (pixelsPerCell > 0) {
+                    val aw = atlas.width.toFloat(); val ah = atlas.height.toFloat()
+                    u0 = (x * stride + gutter) / aw
+                    u1 = (x * stride + gutter + pixelsPerCell) / aw
+                    val row0 = (height - 1 - y) * stride
+                    vNorth = (row0 + gutter) / ah
+                    vSouth = (row0 + gutter + pixelsPerCell) / ah
+                } else {
+                    u0 = x / w; u1 = (x + 1) / w
+                    vSouth = (height - y) / h; vNorth = (height - 1 - y) / h
+                }
                 val uvSW = floatArrayOf(u0, vSouth)
                 val uvSE = floatArrayOf(u1, vSouth)
                 val uvNE = floatArrayOf(u1, vNorth)
@@ -266,7 +286,11 @@ class TerrainBakeResult(
     /** Cliff-record cells whose cliff tile texture resolved. */
     val cliffTexelCells: Int,
     /** Cells where a sampling box exceeded the class texture's bounds (clamped). */
-    val overflowCells: Int
+    val overflowCells: Int,
+    /** Atlas layout the mesh UVs must match (slice 15). */
+    val pixelsPerCell: Int = 4,
+    /** Gutter ring width baked around each cell's texels (slice 15). */
+    val gutter: Int = 0
 )
 
 /**
@@ -282,6 +306,13 @@ class TerrainBakeResult(
  * Blend shapes are still approximations of the retail per-pixel alpha
  * masks (the same labeled simplification stage 2 made), now baked at
  * [pixelsPerCell] resolution per cell.
+ *
+ * Slice 15: with [gutter] > 0 each cell's texels are inset by a ring
+ * of its own replicated edge texels. Without it, bilinear taps at a
+ * cell border (and, on the GL path, every mip level below the top)
+ * average the NEIGHBOUR cell's colors into the border — the diamond
+ * bleed visible on device. The mesh UVs must be built with the same
+ * layout ([TerrainHeightfield.buildTriangles]' pixelsPerCell/gutter).
  */
 object TerrainBaker {
 
@@ -337,13 +368,15 @@ object TerrainBaker {
     fun bake(
         bt: BlendTileData,
         textures: TerrainTextureSet,
-        pixelsPerCell: Int = 4
+        pixelsPerCell: Int = 4,
+        gutter: Int = 0
     ): TerrainBakeResult {
         val w = bt.width
         val h = bt.height
         val p = pixelsPerCell
-        val atlasW = w * p
-        val atlasH = h * p
+        val stride = p + 2 * gutter
+        val atlasW = w * stride
+        val atlasH = h * stride
         val atlas = IntArray(atlasW * atlasH)
 
         fun classColor(className: String): Int? {
@@ -358,6 +391,15 @@ object TerrainBaker {
             return shade(base, 0.94 + ((hash ushr 9) and 0xFF) / 255.0 * 0.12)
         }
 
+        /** The 32x32 tile-quadrant region origin of (class, tileIndex) in its class texture. */
+        fun tileRegion(cls: TerrainTextureClass, tileIndex: Int): Pair<Int, Int> {
+            val srcTile = BlendTileData.sourceTileOf(tileIndex)
+            val quad = BlendTileData.quadrantOf(tileIndex)
+            val local = srcTile - cls.firstTile
+            return ((local % cls.tilesPerRow) * 64 + (quad and 1) * 32) to
+                ((local / cls.tilesPerRow) * 64 + ((quad shr 1) and 1) * 32)
+        }
+
         // Per-(class, tileIndex) quadrant thumbnails, box-averaged with
         // stage 2's exact per-subpixel box formula; null = class texture
         // unavailable (the caller falls back to the palette).
@@ -369,11 +411,7 @@ object TerrainBaker {
             val result = if (tex == null) {
                 null
             } else {
-                val srcTile = BlendTileData.sourceTileOf(tileIndex)
-                val quad = BlendTileData.quadrantOf(tileIndex)
-                val local = srcTile - cls.firstTile
-                val regionX = (local % cls.tilesPerRow) * 64 + (quad and 1) * 32
-                val regionY = (local / cls.tilesPerRow) * 64 + ((quad shr 1) and 1) * 32
+                val (regionX, regionY) = tileRegion(cls, tileIndex)
                 var overflow = false
                 val px = IntArray(p * p)
                 for (j in 0 until p) {
@@ -407,14 +445,18 @@ object TerrainBaker {
             return cls to (cls?.let { thumbnail(it, tileIndex) })
         }
 
+
+
         var texelCells = 0; var paletteCells = 0
         var blendMixes = 0; var extraBlendMixes = 0
         var cliffRecordCells = 0; var cliffTexelCells = 0
         val overflowSeen = HashSet<Int>()
 
         for (y in 0 until h) {
-            val atlasRow0 = (h - 1 - y) * p
+            val atlasRow0 = (h - 1 - y) * stride
             for (x in 0 until w) {
+                val cellX0 = x * stride + gutter
+                val cellY0 = atlasRow0 + gutter
                 val cell = y * w + x
                 val tileIdx = bt.tileIndexAt(cell)
                 val srcTile = BlendTileData.sourceTileOf(tileIdx)
@@ -443,7 +485,11 @@ object TerrainBaker {
                 for (j in 0 until p) {
                     for (i in 0 until p) {
                         val sp = j * p + i
-                        var col: Int = if (thumb != null) thumb.pixels[sp] else paletteFor(cls, srcTile, quad)
+                        var col: Int = if (thumb != null) {
+                            thumb.pixels[sp]
+                        } else {
+                            paletteFor(cls, srcTile, quad)
+                        }
 
                         fun applyBlend(
                             horiz: Boolean, vert: Boolean, rD: Boolean, lD: Boolean,
@@ -472,7 +518,32 @@ object TerrainBaker {
                                 if (tCol != null) mix(col, shade(tCol, 0.72), 0.65) else shade(col, 0.75)
                             }
                         }
-                        atlas[(atlasRow0 + j) * atlasW + x * p + i] = (0xFF shl 24) or col
+                        atlas[(cellY0 + j) * atlasW + cellX0 + i] = (0xFF shl 24) or col
+                    }
+                }
+
+                // Gutter ring: replicate this cell's own edge texels
+                // outward, so bilinear taps and the first mip levels at
+                // a cell border average THIS cell's colors instead of
+                // bleeding the neighbour's (the diamond-seam fix).
+                if (gutter > 0) {
+                    for (j in 0 until p) {
+                        val rowBase = (cellY0 + j) * atlasW
+                        val first = atlas[rowBase + cellX0]
+                        val last = atlas[rowBase + cellX0 + p - 1]
+                        for (g in 1..gutter) {
+                            atlas[rowBase + cellX0 - g] = first
+                            atlas[rowBase + cellX0 + p - 1 + g] = last
+                        }
+                    }
+                    for (ci in -gutter until p + gutter) {
+                        val colX = cellX0 + ci
+                        val top = atlas[cellY0 * atlasW + colX]
+                        val bot = atlas[(cellY0 + p - 1) * atlasW + colX]
+                        for (g in 1..gutter) {
+                            atlas[(cellY0 - g) * atlasW + colX] = top
+                            atlas[(cellY0 + p - 1 + g) * atlasW + colX] = bot
+                        }
                     }
                 }
             }
@@ -486,7 +557,9 @@ object TerrainBaker {
             extraBlendMixes = extraBlendMixes,
             cliffRecordCells = cliffRecordCells,
             cliffTexelCells = cliffTexelCells,
-            overflowCells = overflowSeen.size
+            overflowCells = overflowSeen.size,
+            pixelsPerCell = p,
+            gutter = gutter
         )
     }
 }
@@ -586,13 +659,20 @@ class TemplateModels private constructor(
          * later definitions win). The family census scans every INI in
          * the directory so Road-family templates are recognized.
          */
-        fun load(extractDir: File): TemplateModels {
+        fun load(extractDir: File): TemplateModels = load(extractDir, emptyList())
+
+        /**
+         * Slice 21: as [load], with the Community Patch layer's object
+         * documents applied OVER the directory's (family census and
+         * model pass both see them last, so a patched definition wins
+         * exactly as it does in [zhe.sim.TemplateDb]).
+         */
+        fun load(extractDir: File, patchObjectDocs: List<IniDocument>): TemplateModels {
             val files = extractDir.listFiles { f -> f.isFile && f.name.endsWith(".ini", ignoreCase = true) }
                 ?.sortedBy { it.name } ?: emptyList()
 
             val families = HashMap<String, String>()
-            for (f in files) {
-                val doc = try { IniParser.parse(f.readBytes()) } catch (e: Exception) { continue }
+            fun scanFamilies(doc: IniDocument) {
                 for (kind in listOf("Object", "ObjectReskin", "Road")) {
                     for (b in doc.blocks(kind)) {
                         val raw = b.name ?: continue
@@ -601,23 +681,44 @@ class TemplateModels private constructor(
                     }
                 }
             }
+            for (f in files) {
+                val doc = try { IniParser.parse(f.readBytes()) } catch (e: Exception) { continue }
+                scanFamilies(doc)
+            }
+            for (doc in patchObjectDocs) scanFamilies(doc)
 
             val ownModel = HashMap<String, TemplateModelRef>()
             val reskinBase = HashMap<String, String>()
             val firstDrawClass = HashMap<String, String>()
-            val objectDocs = mutableListOf<java.io.File>()
+            val objectDocs = mutableListOf<IniDocument>()
             files.firstOrNull { it.name.equals("Data_INI_Default_Object.ini", ignoreCase = true) }
-                ?.let { objectDocs += it }
-            files.filter { it.name.startsWith("Data_INI_Object", ignoreCase = true) }
-                .forEach { objectDocs += it }
-            for (f in objectDocs) {
-                val doc = try { IniParser.parse(f.readBytes()) } catch (e: Exception) { continue }
-                for (b in doc.blocks("Object")) {
-                    val n = b.name ?: continue
-                    val key = n.lowercase()
-                    b.children("Draw").firstOrNull()?.moduleClass?.let { firstDrawClass[key] = it }
-                    blockModel(b, "Object")?.let { ownModel[key] = it }
+                ?.let { f ->
+                    try { IniParser.parse(f.readBytes()) } catch (e: Exception) { null }
+                        ?.let { objectDocs += it }
                 }
+            files.filter { it.name.startsWith("Data_INI_Object", ignoreCase = true) }
+                .forEach { f ->
+                    try { IniParser.parse(f.readBytes()) } catch (e: Exception) { null }
+                        ?.let { objectDocs += it }
+                }
+            objectDocs += patchObjectDocs
+            // Slice 21: with patch documents present, Object blocks are
+            // composed with the same engine semantics TemplateDb uses
+            // (a partial override's Draw replaces by module tag; a
+            // field-only override leaves the retail Draw in place).
+            val objectBlocks: List<IniBlock> = if (patchObjectDocs.isEmpty()) {
+                objectDocs.flatMap { it.blocks("Object") }
+            } else {
+                zhe.sim.mergeObjectBlocks(objectDocs.flatMap { it.blocks })
+                    .filter { it.kind.equals("Object", ignoreCase = true) }
+            }
+            for (b in objectBlocks) {
+                val n = b.name ?: continue
+                val key = n.lowercase()
+                b.children("Draw").firstOrNull()?.moduleClass?.let { firstDrawClass[key] = it }
+                blockModel(b, "Object")?.let { ownModel[key] = it }
+            }
+            for (doc in objectDocs) {
                 for (b in doc.blocks("ObjectReskin")) {
                     val raw = b.name ?: continue
                     val parts = raw.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
@@ -683,11 +784,19 @@ private fun fxExcludedMeshes(model: W3dModel): Set<String> =
  * House-color overlays whose texture does not resolve are excluded
  * (see [HouseColor]). When [treeTextureName] resolves, it replaces
  * every mesh texture (the retail W3DTreeDraw behavior).
+ *
+ * Slice 16: [onlyMeshes] restricts the build to one [RigPart]'s mesh
+ * set — the static per-part geometry the articulated instancing path
+ * draws. The triangles stay in BIND MODEL space (exactly the space
+ * the whole-model build produces); the per-frame part matrix is the
+ * bind-to-posed delta that moves them (see [UnitPoseComposer]).
+ * Defaults to the whole-model build every pre-16 caller uses.
  */
 fun buildModelRenderData(
     model: W3dModel,
     libraries: List<TextureLibrary>,
-    treeTextureName: String?
+    treeTextureName: String?,
+    onlyMeshes: Set<String>? = null
 ): ModelRenderData {
     val overrideTex = treeTextureName?.let { name ->
         libraries.firstNotNullOfOrNull { it.resolve(name) }
@@ -707,6 +816,7 @@ fun buildModelRenderData(
 
     for (placed in model.placedMeshes()) {
         val mesh = placed.geometry
+        if (onlyMeshes != null && mesh.fullName !in onlyMeshes) continue
         if (mesh.fullName in excluded) continue
         if (!mesh.isComplete) continue
         completeMeshes++
@@ -757,7 +867,10 @@ fun buildModelRenderData(
             val uvArr = if (uv != null) floatArrayOf(
                 uv[i0 * 2], uv[i0 * 2 + 1], uv[i1 * 2], uv[i1 * 2 + 1], uv[i2 * 2], uv[i2 * 2 + 1]
             ) else null
-            out += RenderTri(p(i0), p(i1), p(i2), n(i0), n(i1), n(i2), uvArr, tex, sceneFlatColor(mesh.fullName), meshTint)
+            out += RenderTri(
+                p(i0), p(i1), p(i2), n(i0), n(i1), n(i2), uvArr, tex, sceneFlatColor(mesh.fullName),
+                meshTint, mesh.blendForTriangle(t)
+            )
             if (tex != null) textured++ else flat++
         }
     }
@@ -788,7 +901,7 @@ fun transformTris(tris: List<RenderTri>, m: Mat4): List<RenderTri> =
         RenderTri(
             m.transformPoint(t.p0), m.transformPoint(t.p1), m.transformPoint(t.p2),
             m.transformDirection(t.n0), m.transformDirection(t.n1), m.transformDirection(t.n2),
-            t.uv, t.texture, t.flatColor
+            t.uv, t.texture, t.flatColor, t.tint, t.blend
         )
     }
 

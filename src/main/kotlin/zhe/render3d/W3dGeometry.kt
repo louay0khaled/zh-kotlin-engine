@@ -14,10 +14,12 @@ import zhe.w3d.W3dMeshHeader3
  */
 object W3dRenderChunks {
     const val MATERIAL_INFO = 0x0028
+    const val SHADERS = 0x0029
     const val TEXTURES = 0x0030
     const val TEXTURE = 0x0031
     const val TEXTURE_NAME = 0x0032
     const val MATERIAL_PASS = 0x0038
+    const val SHADER_IDS = 0x003A
     const val TEXTURE_STAGE = 0x0048
     const val TEXTURE_IDS = 0x0049
     const val STAGE_TEXCOORDS = 0x004A
@@ -56,6 +58,18 @@ data class W3dPivot(
  * to the triangle count in every case, never the vertex count. (This
  * was originally misread as per-vertex, which stripped the skin from
  * 252 of the War Factory's 582 main-mesh triangles.)
+ *
+ * Material assignment (slice 15) mirrors it: the SHADERS chunk decodes
+ * into [shaders], and pass 0's SHADER_IDS resolve to a per-triangle
+ * shader index ([triangleShaderIds], or [singleShaderIndex] when the
+ * whole mesh shares one). SHADER_IDS is authored per-VERTEX in the
+ * W3D format; the extractor resolves a per-vertex array to triangles
+ * by each triangle's FIRST vertex (a triangle whose three vertices
+ * disagree is the only approximation — the slice-15 census counts
+ * them: 1,304 of 70,557 meshes name more than one shader in pass 0).
+ * A chunk length matching neither the vertex nor the triangle count
+ * falls back to its first entry. Meshes without a SHADERS chunk (or
+ * hand-built fixtures) report [BlendSpec.OPAQUE] for every triangle.
  */
 class W3dMeshGeometry(
     val meshName: String,
@@ -69,7 +83,10 @@ class W3dMeshGeometry(
     val textureNames: List<String>,
     val hasInfluences: Boolean,
     val headerNumTris: Long?,
-    val headerNumVertices: Long?
+    val headerNumVertices: Long?,
+    val triangleShaderIds: IntArray? = null,
+    val singleShaderIndex: Int = 0,
+    val shaders: List<W3dShader> = emptyList()
 ) {
     /** Canonical "CONTAINER.MESH" name, upper-cased (W3D names are case-insensitive). */
     val fullName: String get() = "$containerName.$meshName".uppercase()
@@ -79,6 +96,17 @@ class W3dMeshGeometry(
 
     fun textureIndexForTriangle(t: Int): Int =
         triangleTextureIds?.getOrNull(t) ?: singleTextureIndex
+
+    fun shaderIndexForTriangle(t: Int): Int =
+        triangleShaderIds?.getOrNull(t) ?: singleShaderIndex
+
+    /** The decoded shader for triangle [t], or null when the mesh carries none. */
+    fun shaderForTriangle(t: Int): W3dShader? =
+        shaders.getOrNull(shaderIndexForTriangle(t))
+
+    /** The render classification for triangle [t] (OPAQUE when unauthored). */
+    fun blendForTriangle(t: Int): BlendSpec =
+        shaderForTriangle(t)?.blendSpec() ?: BlendSpec.OPAQUE
 
     /** All triangle indices address real vertices. */
     val indicesInRange: Boolean get() = triangles.all { it in 0 until vertexCount }
@@ -520,6 +548,55 @@ object W3dGeometryExtractor {
             }
         }
 
+        // ---- materials (slice 15): SHADERS structs + pass-0 SHADER_IDS ----
+        val shaders = mesh.child(W3dRenderChunks.SHADERS)?.let { chunk ->
+            val raw = chunk.payloadReader().bytes(chunk.dataSize)
+            val count = chunk.dataSize / SHADER_BYTES
+            (0 until count).map { i ->
+                val o = i * SHADER_BYTES
+                fun u(off: Int) = raw[o + off].toInt() and 0xFF
+                W3dShader(
+                    depthCompare = u(0),
+                    depthMask = u(1) != 0,
+                    colorMask = u(2),
+                    destBlend = u(3),
+                    fogFunc = u(4),
+                    priGradient = u(5),
+                    secGradient = u(6),
+                    srcBlend = u(7),
+                    texturing = u(8) != 0,
+                    detailColorFunc = u(9),
+                    detailAlphaFunc = u(10),
+                    shaderPreset = u(11),
+                    alphaTest = u(12) != 0
+                )
+            }
+        } ?: emptyList()
+
+        var triangleShaderIds: IntArray? = null
+        var singleShaderIndex = 0
+        pass?.child(W3dRenderChunks.SHADER_IDS)?.let { ids ->
+            val r = ids.payloadReader()
+            val n = ids.dataSize / 4
+            if (n > 0) {
+                val arr = IntArray(n) { r.u32le().toInt() }
+                val triCount = triangles.size / 3
+                val vertexCount = positions.size / 3
+                when {
+                    n == 1 -> singleShaderIndex = arr[0]
+                    n == vertexCount -> {
+                        // Authored per-vertex: a triangle takes its first
+                        // vertex's shader (see the class doc).
+                        triangleShaderIds = IntArray(triCount) { t ->
+                            arr.getOrElse(triangles[t * 3]) { arr[0] }
+                        }
+                    }
+                    n == triCount -> triangleShaderIds = arr
+                    else -> singleShaderIndex = arr[0]
+                }
+            }
+        }
+
         return W3dMeshGeometry(
             meshName = header?.meshName ?: "",
             containerName = header?.containerName ?: "",
@@ -532,7 +609,10 @@ object W3dGeometryExtractor {
             textureNames = textureNames,
             hasInfluences = mesh.child(W3dChunkTypes.VERTEX_INFLUENCES) != null,
             headerNumTris = header?.numTris,
-            headerNumVertices = header?.numVertices
+            headerNumVertices = header?.numVertices,
+            triangleShaderIds = triangleShaderIds,
+            singleShaderIndex = singleShaderIndex,
+            shaders = shaders
         )
     }
 
@@ -614,4 +694,7 @@ object W3dGeometryExtractor {
 
     /** W3dPivotStruct: char[16] + u32 + vec3 + vec3 + quat(4 x f32) = 60 bytes. */
     private const val PIVOT_BYTES = 60
+
+    /** W3dShaderStruct size in the SHADERS chunk (16 bytes, census-verified). */
+    private const val SHADER_BYTES = 16
 }

@@ -16,7 +16,13 @@ class RenderTri(
     val texture: RenderTexture?,
     val flatColor: Int,
     /** Multiplicative tint applied to sampled texels (house-color surfaces). */
-    val tint: Int = 0xFFFFFF
+    val tint: Int = 0xFFFFFF,
+    /**
+     * Authored material state (slice 15): blend factors + alpha test +
+     * depth write, resolved from the mesh's W3D shader. OPAQUE is the
+     * default, so every pre-slice-15 construction renders unchanged.
+     */
+    val blend: BlendSpec = BlendSpec.OPAQUE
 )
 
 /**
@@ -116,7 +122,26 @@ class SoftwareRenderer(val width: Int, val height: Int) {
         framebuffer.fill(background)
         zbuffer.fill(Float.MAX_VALUE)
         val light = Camera.normalize(lightDirection)
-        for (tri in tris) rasterize(tri, camera, light)
+        // Slice 15 two-pass material rendering, mirroring the GL path:
+        // pass 1 draws everything whose blend factors are the identity
+        // (opaque + alpha-tested cutout) in scene order with depth
+        // writes; pass 2 draws the blend-authored triangles
+        // back-to-front (painter order by centroid distance) with
+        // depth testing but per-shader depth writes.
+        val transparent = ArrayList<RenderTri>()
+        for (tri in tris) {
+            if (tri.blend.needsBlendPass) transparent += tri else rasterize(tri, camera, light)
+        }
+        if (transparent.isNotEmpty()) {
+            val eye = camera.eye
+            transparent.sortByDescending { tri ->
+                val cx = (tri.p0.x + tri.p1.x + tri.p2.x) / 3f - eye.x
+                val cy = (tri.p0.y + tri.p1.y + tri.p2.y) / 3f - eye.y
+                val cz = (tri.p0.z + tri.p1.z + tri.p2.z) / 3f - eye.z
+                cx * cx + cy * cy + cz * cz
+            }
+            for (tri in transparent) rasterize(tri, camera, light)
+        }
         return framebuffer
     }
 
@@ -180,8 +205,26 @@ class SoftwareRenderer(val width: Int, val height: Int) {
                 } else {
                     tri.flatColor
                 }
-                zbuffer[idx] = z
-                framebuffer[idx] = shadeColor(base, shade)
+                val spec = tri.blend
+                val srcAlpha = (base ushr 24) and 0xFF
+                // Alpha test (cutout family): discard BEFORE any depth
+                // write so a discarded texel never occludes what is
+                // behind the card.
+                if (spec.alphaTest && srcAlpha < BlendSpec.ALPHA_TEST_CUTOFF_BYTE) continue
+                val shaded = shadeColor(base, shade)
+                if (!spec.needsBlendPass) {
+                    zbuffer[idx] = z
+                    framebuffer[idx] = shaded
+                } else {
+                    if (spec.depthWrite) zbuffer[idx] = z
+                    val dst = framebuffer[idx]
+                    framebuffer[idx] = blendPixel(
+                        spec,
+                        (shaded shr 16) and 0xFF, (shaded shr 8) and 0xFF, shaded and 0xFF,
+                        srcAlpha,
+                        (dst shr 16) and 0xFF, (dst shr 8) and 0xFF, dst and 0xFF
+                    )
+                }
             }
         }
     }
@@ -193,7 +236,9 @@ class SoftwareRenderer(val width: Int, val height: Int) {
         fun tintMultiply(argb: Int, tint: Int): Int {
             if (tint == 0xFFFFFF) return argb
             fun ch(shift: Int): Int = (((argb shr shift) and 0xFF) * ((tint shr shift) and 0xFF)) / 255
-            return (0xFF shl 24) or (ch(16) shl 16) or (ch(8) shl 8) or ch(0)
+            // The texel's alpha is preserved (slice 15): tinting a
+            // house-colour material must not change its coverage.
+            return (argb and (0xFF shl 24)) or (ch(16) shl 16) or (ch(8) shl 8) or ch(0)
         }
 
         fun shadeColor(argb: Int, shade: Float): Int {

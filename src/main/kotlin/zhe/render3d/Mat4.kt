@@ -40,6 +40,29 @@ class Mat4(val m: FloatArray) {
      * rotation + translation (W3D pivots carry no scale), so the upper 3x3
      * applies directly and the result just needs renormalizing.
      */
+    /**
+     * Inverse of a rigid transform (orthonormal rotation + translation,
+     * no scale/shear — every W3D pivot matrix qualifies): the transpose
+     * of the rotation over the negated rotated translation. Slice 16
+     * uses it to express part geometry in its pivot's local space.
+     */
+    fun inversedRigid(): Mat4 {
+        val r = m
+        // R^T
+        val i00 = r[0]; val i01 = r[4]; val i02 = r[8]
+        val i10 = r[1]; val i11 = r[5]; val i12 = r[9]
+        val i20 = r[2]; val i21 = r[6]; val i22 = r[10]
+        val tx = r[3]; val ty = r[7]; val tz = r[11]
+        return Mat4(
+            floatArrayOf(
+                i00, i01, i02, -(i00 * tx + i01 * ty + i02 * tz),
+                i10, i11, i12, -(i10 * tx + i11 * ty + i12 * tz),
+                i20, i21, i22, -(i20 * tx + i21 * ty + i22 * tz),
+                0f, 0f, 0f, 1f
+            )
+        )
+    }
+
     fun transformDirection(d: Vec3): Vec3 {
         val x = m[0] * d.x + m[1] * d.y + m[2] * d.z
         val y = m[4] * d.x + m[5] * d.y + m[6] * d.z

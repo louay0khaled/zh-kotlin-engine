@@ -38,7 +38,14 @@ import java.util.IdentityHashMap
  */
 object SceneCache {
 
-    const val FORMAT_VERSION = 1
+    /**
+     * v2 (slice 15): triangles also serialize their [BlendSpec]
+     * (src/dst factors, alpha-test flag, depth-write flag) and the
+     * content hash covers it — a v1 entry is rejected by the version
+     * check and rebuilt, which also flushes pre-slice-15 scenes whose
+     * terrain UVs predate the atlas gutter.
+     */
+    const val FORMAT_VERSION = 2
 
     private val MAGIC = byteArrayOf(0x5A, 0x48, 0x53, 0x43) // "ZHSC"
 
@@ -49,6 +56,36 @@ object SceneCache {
     private const val MAX_TEXTURE_PIXELS = 1 shl 26 // 67M px per texture
     private const val MAX_TOTAL_PIXELS = 300_000_000L
     private const val MAX_TRIANGLES = 8_000_000
+
+    /**
+     * Slice 18: the per-map cache file name for a map entry — the
+     * ONLY naming rule both the JVM probes and the Android loader
+     * use, so a cache written by one is readable by the other and a
+     * different map can never collide with (or poison) another's
+     * entry. The source fingerprint already covers the feeding
+     * archives; the file name carries the map identity. The legacy
+     * "tundra-static-scene.bin" name is retired by this rule (a
+     * first launch after the rename simply rebuilds that one scene).
+     */
+    fun fileNameForMap(mapEntryName: String): String {
+        val base = mapEntryName.replace('/', '\\').substringAfterLast('\\')
+            .removeSuffix(".map").removeSuffix(".MAP")
+        val slug = StringBuilder()
+        var lastDash = true
+        for (c in base.lowercase()) {
+            val ok = c in 'a'..'z' || c in '0'..'9'
+            if (ok) {
+                slug.append(c)
+                lastDash = false
+            } else if (!lastDash) {
+                slug.append('-')
+                lastDash = true
+            }
+        }
+        var s = slug.toString().trim('-')
+        if (s.isEmpty()) s = "map"
+        return "scene-$s.bin"
+    }
 
     /** A cacheable static scene: the triangle soup plus the two census
      *  numbers the status report shows (placed objects, terrain share). */
@@ -126,6 +163,8 @@ object SceneCache {
             val tex = tri.texture
             if (tex == null) putInt(-1) else { putInt(1); md.update(textureDigest(tex)) }
             putInt(tri.flatColor); putInt(tri.tint)
+            putInt(tri.blend.srcBlend); putInt(tri.blend.dstBlend)
+            putInt(if (tri.blend.alphaTest) 1 else 0); putInt(if (tri.blend.depthWrite) 1 else 0)
         }
         return md.digest().toHex()
     }
@@ -173,6 +212,11 @@ object SceneCache {
                 if (tri.texture != null) out.writeInt(index[tri.texture]!!)
                 out.writeInt(tri.flatColor)
                 out.writeInt(tri.tint)
+                out.writeByte(tri.blend.srcBlend)
+                out.writeByte(tri.blend.dstBlend)
+                out.writeByte(
+                    (if (tri.blend.alphaTest) 1 else 0) or (if (tri.blend.depthWrite) 2 else 0)
+                )
             }
         }
         if (!tmp.renameTo(file)) {
@@ -240,7 +284,17 @@ object SceneCache {
                     } else null
                     val flatColor = inp.readInt()
                     val tint = inp.readInt()
-                    tris += RenderTri(p0, p1, p2, n0, n1, n2, uv, texture, flatColor, tint)
+                    val srcBlend = inp.readByte().toInt()
+                    val dstBlend = inp.readByte().toInt()
+                    if (srcBlend !in 0..7 || dstBlend !in 0..7) return null
+                    val blendFlags = inp.readByte().toInt()
+                    if (blendFlags and 0xFC != 0) return null
+                    val blend = BlendSpec(
+                        srcBlend, dstBlend,
+                        alphaTest = blendFlags and 1 != 0,
+                        depthWrite = blendFlags and 2 != 0
+                    )
+                    tris += RenderTri(p0, p1, p2, n0, n1, n2, uv, texture, flatColor, tint, blend)
                 }
                 if (inp.read() != -1) return null // trailing garbage
                 val data = Data(tris, terrainTriangleCount, placedCount)

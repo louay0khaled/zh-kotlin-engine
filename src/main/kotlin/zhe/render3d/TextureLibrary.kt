@@ -21,6 +21,13 @@ class RenderTexture(val width: Int, val height: Int, val argb: IntArray) {
      * Scorpion's scrolling tread mapper spans u -2.4..3.3). Clamping —
      * the slice-6 behavior — smeared edge texels across those faces.
      * The bilinear tap neighbors wrap too, so tile seams blend.
+     *
+     * ALPHA: since slice 15 the returned alpha is the texel's REAL
+     * interpolated alpha, not a forced 0xFF — the renderers consume
+     * it through [RenderTri.blend] (alpha test + blend factors).
+     * Forcing it opaque painted the RGB stored under transparent
+     * texels (pure black in the Chinook's AVComanche_p rotor texture)
+     * as solid geometry.
      */
     fun sample(u: Float, v: Float): Int {
         if (width <= 0 || height <= 0) return 0xFF808080.toInt()
@@ -38,10 +45,11 @@ class RenderTexture(val width: Int, val height: Int, val argb: IntArray) {
         val c01 = argb[y1 * width + x0]; val c11 = argb[y1 * width + x1]
         fun mix(a: Int, b: Int, t: Float): Int = (a + (b - a) * t + 0.5f).toInt()
         fun chan(c: Int, shift: Int): Int = (c shr shift) and 0xFF
+        val a = mix(mix(chan(c00, 24), chan(c10, 24), tx), mix(chan(c01, 24), chan(c11, 24), tx), ty)
         val r = mix(mix(chan(c00, 16), chan(c10, 16), tx), mix(chan(c01, 16), chan(c11, 16), tx), ty)
         val g = mix(mix(chan(c00, 8), chan(c10, 8), tx), mix(chan(c01, 8), chan(c11, 8), tx), ty)
         val b = mix(mix(chan(c00, 0), chan(c10, 0), tx), mix(chan(c01, 0), chan(c11, 0), tx), ty)
-        return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        return (a.coerceIn(0, 255) shl 24) or (r shl 16) or (g shl 8) or b
     }
 }
 
