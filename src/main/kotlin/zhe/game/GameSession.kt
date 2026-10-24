@@ -1,9 +1,12 @@
 package zhe.game
 
+import zhe.sim.BuildRules
 import zhe.sim.Entity
 import zhe.sim.ObjectTemplate
 import zhe.sim.Order
 import zhe.sim.PassabilityGrid
+import zhe.sim.PowerModel
+import zhe.sim.SimEvent
 import zhe.sim.SimPlayer
 import zhe.sim.SimWorld
 import zhe.sim.Simulation
@@ -26,11 +29,30 @@ import kotlin.math.atan2
  * factory + supply structure at its real player start (factory 90 units
  * toward the enemy start, supply structure 90 units sideways), one
  * supply hauler, and the data's DefaultStartingCash. Production runs
- * through the INI-derived factory catalog ([Simulation.enqueueFactoryProduction]);
- * the kernel has no power mechanic and no construction (dozer)
- * mechanic, so no power plants are placed and buildings cannot be
- * built during a match — base construction is a v2 item, documented
- * in the README slice section.
+ * through the INI-derived factory catalog ([Simulation.enqueueFactoryProduction]).
+ *
+ * Slice 17 adds the construction game on top: the human produces a
+ * dozer/worker at the command center (the real UNIT_BUILD product of
+ * every faction's CC) and raises any structure of its DOZER_CONSTRUCT
+ * palette through [orderBuild] — placement validity, build progress,
+ * cancellation refunds and dozer repair are the kernel's. Construction
+ * is human-driven in this controller (the AI keeps its pre-built base;
+ * the builder-mode AI plays only in its own from-scratch scenario).
+ * Power accounting is always visible in the snapshot; power EFFECTS
+ * (production slowdown, POWERED-defense shutdown) run only when the
+ * session is created with [powerEnabled] — the default keeps every
+ * pre-slice-17 scripted match bit-identical.
+ *
+ * Slice 18 adds the from-scratch skirmish mode: when [humanKit] and
+ * [aiKit] are both given, NO base is scenario-placed — each side
+ * starts with only its faction kit (command center + one builder +
+ * DefaultStartingCash) at its real map start, the retail skirmish
+ * opening. The AI side is registered in the AI's builder mode (it
+ * raises its own base through the slice-17 construction chain); the
+ * human drives their builder through this same API, and the human
+ * auto-haul assist resolves the supply center dynamically once the
+ * human has raised one. With both kits null the session is exactly
+ * the pre-built slice-12/17 match, bit for bit.
  *
  * The AI side is driven by a [SkirmishAi] registered for that player
  * only. The human side gets ONE assist, the join half of the AI's
@@ -59,6 +81,14 @@ class GameSession(
     /** Which faction setup the AI plays (default: the slice-4 GLA's). */
     val aiSide: SideConfig = GLA,
     /**
+     * Slice 18: the human's faction kit for a from-scratch match
+     * (see the class doc). Must be given together with [aiKit];
+     * both null = the pre-built match.
+     */
+    val humanKit: FactionKit? = null,
+    /** Slice 18: the AI's faction kit for a from-scratch match; see [humanKit]. */
+    val aiKit: FactionKit? = null,
+    /**
      * Start positions (object-space milli-units) for [humanSide] then
      * [aiSide]; defaults to the map's first two player starts in
      * waypoint-number order, like the slice-4 match.
@@ -66,7 +96,29 @@ class GameSession(
     starts: List<Pair<Long, Long>> = world.playerStarts.entries.sortedBy { it.key }.map { it.value },
     val ticksPerSecond: Int = TICKS_PER_SECOND,
     /** Match length cap in sim ticks; reaching it undecided ends the match as [Outcome.TIMEOUT]. */
-    val maxTicks: Int = DEFAULT_MAX_TICKS
+    val maxTicks: Int = DEFAULT_MAX_TICKS,
+    /**
+     * Slice 17: run the kernel's power EFFECTS (low-power production
+     * slowdown + POWERED-defense shutdown) with the GameData factors
+     * of the loaded DB. Default false: the slice-12 scripted match and
+     * every other pre-slice-17 driver stay bit-identical. The Android
+     * game passes true.
+     */
+    val powerEnabled: Boolean = false,
+    /**
+     * Slice 20: let the builder AI raise + fire its faction
+     * superweapon (from-scratch mode only). Default false — the
+     * slice-12/18 scripted matches stay bit-identical; the Android
+     * game passes true.
+     */
+    val aiSuperweapon: Boolean = false,
+    /**
+     * Slice 20: the AI's research list (from-scratch mode only).
+     * Null (the default — every scripted probe) = the AI researches
+     * NOTHING; pass the AI kit's [FactionKit.researchList] to enable
+     * it, as the Android game does.
+     */
+    val aiResearchList: List<String>? = null
 ) {
     /**
      * One side's scenario setup: the four starting templates by role.
@@ -90,6 +142,9 @@ class GameSession(
 
         /** Factory offset from the start anchor, toward the enemy start (slice-4 arrangement). */
         const val FACTORY_FORWARD_MILLI = 90_000L
+
+        /** From-scratch builder offset from the start anchor, toward the enemy start (slice 17/18 arrangement). */
+        const val BUILDER_FORWARD_MILLI = 90_000L
 
         /** Multi-unit order formation: 3-wide grid spacing (milli-units). */
         const val FORMATION_SPACING_MILLI = 25_000L
@@ -134,7 +189,45 @@ class GameSession(
         val radiusMilli: Long,
         val isStructure: Boolean,
         /** True when the entity belongs to the human — the UI may select and command it. */
-        val selectable: Boolean
+        val selectable: Boolean,
+        /**
+         * Slice 16 (presentation-only): true when the entity's
+         * position changed since the previous snapshot. Renderers use
+         * it for state-based clip choice; the kernel never sees it.
+         */
+        val moving: Boolean,
+        /** Slice 16: ground speed estimate, milli-units per sim tick (0 when still/unknown). */
+        val speedMilliPerTick: Long,
+        /**
+         * Slice 16: the sim tick of this entity's most recent
+         * [SimEvent.Fire], or -1 when it has never fired. Derived by
+         * scanning the kernel's append-only event log with a cursor —
+         * read-only, exactly once per event.
+         */
+        val lastFiredTick: Int,
+        /**
+         * Slice 16: the entity's CURRENT kernel target position
+         * (object-space milli-units), or null when it has no live
+         * target. Lets the renderer aim turrets the way the original
+         * game does, without the renderer touching the kernel.
+         */
+        val targetXMilli: Long?,
+        /** See [targetXMilli]. */
+        val targetYMilli: Long?,
+        /**
+         * Slice 17: construction progress in permille for a structure
+         * being raised (0..999); 1000 for everything else (finished
+         * structures and all units). Renderers scale the model up
+         * from the ground by this fraction.
+         */
+        val constructionPermille: Int = 1000,
+        /**
+         * Slice 20: superweapon charge in permille for a superweapon
+         * structure (1000 = ready to launch); -1 for everything else.
+         */
+        val superweaponChargePermille: Int = -1,
+        /** Slice 20: the structure's superweapon is charged and may be launched. */
+        val superweaponReady: Boolean = false
     )
 
     /** One player's public state for the HUD. */
@@ -144,7 +237,15 @@ class GameSession(
         val cash: Int,
         val combatUnitCount: Int,
         val structureCount: Int,
-        val eliminated: Boolean
+        val eliminated: Boolean,
+        /** Slice 17: power produced by the player's completed structures (EnergyProduction sum). */
+        val powerProduced: Int = 0,
+        /** Slice 17: power consumed by the player's completed structures. */
+        val powerUsed: Int = 0,
+        /** Slice 17: the player is short on power AND this session runs power effects. */
+        val lowPower: Boolean = false,
+        /** Slice 20: the player's researched PLAYER-scope upgrade names (data case). */
+        val researchedUpgrades: Set<String> = emptySet()
     )
 
     /** One queued production item at a factory (head of queue first). */
@@ -153,7 +254,23 @@ class GameSession(
         /** Build ticks left for this item (sim ticks; only the head item counts down). */
         val remainingTicks: Int,
         /** The product's full build time in this session's sim ticks. */
-        val totalTicks: Int
+        val totalTicks: Int,
+        /** Slice 20: true when the item is an upgrade research (templateName is the upgrade). */
+        val isResearch: Boolean = false
+    )
+
+    /** One research option of a human factory, for the research UI (slice 20). */
+    data class ResearchOptionView(
+        val upgradeName: String,
+        val cost: Int,
+        /** Full research time in this session's sim ticks. */
+        val totalTicks: Int,
+        /** "PLAYER" or "OBJECT" (see zhe.sim.ResearchScope). */
+        val scope: String,
+        /** Already in force for its scope (player-wide or on this structure). */
+        val researched: Boolean,
+        /** Currently queued at this factory or (PLAYER scope) anywhere of the player's. */
+        val queued: Boolean
     )
 
     /** An immutable frame of match state for renderers/UIs. */
@@ -170,16 +287,40 @@ class GameSession(
     val sim: Simulation = Simulation(
         world, passability, db.valuePerSupplyBox,
         factoryProducts = db.productions.resolve(db),
-        ticksPerSecond = ticksPerSecond
+        researchGraph = db.research,
+        templateIndex = db.objects,
+        ticksPerSecond = ticksPerSecond,
+        powerModel = if (powerEnabled) {
+            PowerModel(
+                db.minLowEnergyProductionSpeedTenThousandths,
+                db.maxLowEnergyProductionSpeedTenThousandths,
+                db.lowEnergyPenaltyModifierTenThousandths
+            )
+        } else {
+            null
+        },
+        buildRules = BuildRules(
+            db.minDistFromEdgeOfMapForBuildMilli,
+            db.allowedHeightVariationForBuildingMilli,
+            db.buildSpeedMilli,
+            db.supplyBuildBorderMilli
+        )
     )
+
+    /** The resolved construction palettes (builder template name, lowercase → structure templates). */
+    private val constructionPalettes: Map<String, List<ObjectTemplate>> = db.constructions.resolve(db)
 
     val human: SimPlayer
     val aiPlayer: SimPlayer
 
-    /** Entity ids of the human's starting structures, in setup order (command center, factory, supply). */
+    /**
+     * Entity ids of the human's starting structures, in setup order
+     * (pre-built mode: command center, factory, supply; from-scratch
+     * mode: the command center only).
+     */
     val humanBaseIds: List<Int>
 
-    /** Entity ids of the AI's starting structures, in setup order. */
+    /** Entity ids of the AI's starting structures, in setup order; see [humanBaseIds]. */
     val aiBaseIds: List<Int>
 
     private val ai: SkirmishAi
@@ -189,13 +330,32 @@ class GameSession(
     private val lastPositions = HashMap<Int, Pair<Long, Long>>()
     private val facings = HashMap<Int, Float>()
 
+    // Presentation-only animation state (slice 16, never read by the
+    // kernel): a cursor into the kernel's append-only event log, the
+    // per-entity last-fired table it feeds, and the previous
+    // snapshot's tick (the speed estimate's denominator).
+    private var fireEventCursor = 0
+    private val lastFiredTickById = HashMap<Int, Int>()
+    private var lastSnapshotTick = -1
+
     init {
         require(starts.size >= 2) { "GameSession needs two player starts, got ${starts.size}" }
+        require((humanKit == null) == (aiKit == null)) {
+            "GameSession: humanKit and aiKit must be given together (from-scratch mode) or not at all"
+        }
         val (hx, hy) = starts[0]
         val (ex, ey) = starts[1]
 
-        human = sim.addPlayer(humanSide.playerName, humanSide.factionLabel, db.defaultStartingCash, hx, hy)
-        aiPlayer = sim.addPlayer(aiSide.playerName, aiSide.factionLabel, db.defaultStartingCash, ex, ey)
+        human = sim.addPlayer(
+            humanKit?.label ?: humanSide.playerName,
+            humanKit?.label ?: humanSide.factionLabel,
+            db.defaultStartingCash, hx, hy
+        )
+        aiPlayer = sim.addPlayer(
+            aiKit?.label ?: aiSide.playerName,
+            aiKit?.label ?: aiSide.factionLabel,
+            db.defaultStartingCash, ex, ey
+        )
 
         // The map's placed structures become neutral statics (owner -1),
         // exactly as in the slice-4 match.
@@ -203,14 +363,60 @@ class GameSession(
             sim.spawnStatic(db.objectTemplate(s.templateName)!!, s.xMilli, s.yMilli)
         }
 
-        val humanSetup = setupSide(human, humanSide, hx, hy, ex, ey)
-        val aiSetup = setupSide(aiPlayer, aiSide, ex, ey, hx, hy)
-        humanBaseIds = humanSetup.first
-        aiBaseIds = aiSetup.first
-        humanSupplyCenterId = humanSetup.second
-
         ai = SkirmishAi(sim)
-        ai.register(aiPlayer.id, aiSetup.first, aiSetup.second)
+        val hk = humanKit
+        val ak = aiKit
+        if (hk != null && ak != null) {
+            // Slice 18 from-scratch: each side's kit only (command
+            // center + builder) at its real start; the AI raises its
+            // base in builder mode, the human drives their own
+            // builder through this session's construction API.
+            val humanCc = setupScratchSide(human, hk, hx, hy, ex, ey)
+            val aiCc = setupScratchSide(aiPlayer, ak, ex, ey, hx, hy)
+            humanBaseIds = listOf(humanCc)
+            aiBaseIds = listOf(aiCc)
+            // No fixed center exists at setup: the assist resolves
+            // the human's supply structure dynamically (see below).
+            humanSupplyCenterId = -1
+            fun template(name: String): ObjectTemplate =
+                db.objectTemplate(name) ?: error("GameSession: template $name missing from the loaded data")
+            ai.registerBuilder(
+                aiPlayer.id, aiCc, template(ak.builderTemplate),
+                ak.buildOrder.map { template(it) }, ak.supplyTemplate,
+                superweaponTemplate = if (aiSuperweapon) template(ak.superweaponTemplate) else null,
+                // Opt-in only: null (every scripted probe) = the AI
+                // researches nothing, so standing digests cannot
+                // observe slice 20. The Android game passes the AI
+                // kit's own list explicitly.
+                researchList = aiResearchList ?: emptyList()
+            )
+        } else {
+            val humanSetup = setupSide(human, humanSide, hx, hy, ex, ey)
+            val aiSetup = setupSide(aiPlayer, aiSide, ex, ey, hx, hy)
+            humanBaseIds = humanSetup.first
+            aiBaseIds = aiSetup.first
+            humanSupplyCenterId = humanSetup.second
+            ai.register(aiPlayer.id, aiSetup.first, aiSetup.second)
+        }
+    }
+
+    /**
+     * Slice 18: place one side's from-scratch kit — the command
+     * center on the start anchor and one builder [BUILDER_FORWARD_MILLI]
+     * toward the enemy anchor (the slice-17 BuildProbe arrangement).
+     * Returns the command center's entity id.
+     */
+    private fun setupScratchSide(
+        player: SimPlayer,
+        kit: FactionKit,
+        hx: Long, hy: Long, ex: Long, ey: Long
+    ): Int {
+        fun template(name: String): ObjectTemplate =
+            db.objectTemplate(name) ?: error("GameSession: template $name missing from the loaded data")
+        val cc = sim.spawnStatic(template(kit.commandCenterTemplate), hx, hy, player.id)
+        val dirX = if (ex > hx) 1L else -1L
+        sim.spawn(template(kit.builderTemplate), player.id, hx + dirX * BUILDER_FORWARD_MILLI, hy)
+        return cc.id
     }
 
     /**
@@ -274,17 +480,38 @@ class GameSession(
     /** Advance [ticks] ticks (stops early if the match ends). */
     fun run(ticks: Int) = repeat(ticks) { step() }
 
+    /**
+     * The human's live supply-deposit structure. Pre-built mode: the
+     * scenario-given center remembered at setup. From-scratch mode:
+     * the first completed human structure carrying the human kit's
+     * supply template — the human raises it during the match, so no
+     * fixed id exists at setup (null until it stands).
+     */
+    private fun humanSupplyCenter(): Entity? {
+        val kit = humanKit
+        if (kit != null) {
+            return sim.entities.firstOrNull {
+                it.alive && it.ownerId == human.id && it.isStatic &&
+                    !it.underConstruction &&
+                    it.template.name.equals(kit.supplyTemplate, ignoreCase = true)
+            }
+        }
+        return sim.entity(humanSupplyCenterId)?.takeIf { it.alive && it.ownerId == human.id }
+    }
+
     private fun humanAssists() {
         // Elimination (the SkirmishAi rule, applied to the human):
-        // no alive structures and no alive units left.
+        // no alive structures and no alive units left — ImmortalBody
+        // fixtures do not count as surviving units (slice 20).
         if (!sim.isEliminated(human.id) &&
-            sim.structuresOf(human.id).isEmpty() && sim.aliveEntitiesOf(human.id).isEmpty()
+            sim.structuresOf(human.id).isEmpty() &&
+            sim.aliveEntitiesOf(human.id).all { it.template.immortal }
         ) {
             sim.markEliminated(human)
         }
         // Auto-haul join: an idle human hauler joins the supply loop at
         // the human's supply center (the join half of SkirmishAi.economy).
-        val center = sim.entity(humanSupplyCenterId)?.takeIf { it.alive && it.ownerId == human.id } ?: return
+        val center = humanSupplyCenter() ?: return
         for (e in sim.entities) {
             if (e.alive && e.ownerId == human.id && e.template.supplySpec != null &&
                 e.supplyPhase == null && e.order == Order.Idle
@@ -326,6 +553,7 @@ class GameSession(
         val units = orderableMobiles(entityIds)
         units.forEachIndexed { i, e ->
             if (e.supplyPhase != null) sim.cancelSupplyHaul(e)
+            sim.detachBuilder(e) // slice 17: re-tasking a builder releases its site/repair target
             val (dx, dy) = formationOffset(i)
             e.order = Order.MoveTo(xMilli + dx, yMilli + dy)
         }
@@ -337,6 +565,7 @@ class GameSession(
         val units = orderableMobiles(entityIds)
         units.forEachIndexed { i, e ->
             if (e.supplyPhase != null) sim.cancelSupplyHaul(e)
+            sim.detachBuilder(e) // slice 17: as in orderMove
             val (dx, dy) = formationOffset(i)
             e.order = Order.AttackMoveTo(xMilli + dx, yMilli + dy)
         }
@@ -361,9 +590,94 @@ class GameSession(
         val units = orderableMobiles(entityIds)
         for (e in units) {
             if (e.supplyPhase != null) sim.cancelSupplyHaul(e)
+            sim.detachBuilder(e) // slice 17: a stopped builder leaves its site waiting
             e.order = Order.Idle
         }
         return units.size
+    }
+
+    // ------------------------------------------------------------ construction (slice 17)
+
+    /** The human builder entity behind [builderId], or null when it is not one (foreign/static/dead/non-builder). */
+    private fun humanBuilder(builderId: Int): Entity? {
+        val e = sim.entity(builderId) ?: return null
+        if (!e.alive || e.ownerId != human.id || !sim.isBuilder(e)) return null
+        return e
+    }
+
+    /**
+     * The structure templates [builderId] may raise for the human —
+     * the builder's own DOZER_CONSTRUCT palette from the INI chain,
+     * in command-bar slot order; empty when [builderId] is not a live
+     * human builder.
+     */
+    fun buildableStructures(builderId: Int): List<ObjectTemplate> {
+        val b = humanBuilder(builderId) ?: return emptyList()
+        return constructionPalettes[b.template.name.lowercase()] ?: emptyList()
+    }
+
+    /**
+     * Why a build order would fail, or null when it would succeed —
+     * the placement ghost's single source of truth (builder validity,
+     * palette membership, funds, then the kernel's terrain check).
+     */
+    fun validateBuild(builderId: Int, templateName: String, xMilli: Long, yMilli: Long): String? {
+        val b = humanBuilder(builderId) ?: return "not your builder"
+        val template = buildableStructures(builderId)
+            .firstOrNull { it.name.equals(templateName, ignoreCase = true) }
+            ?: return "this builder cannot raise $templateName"
+        if (human.cash < template.buildCost) return "insufficient funds"
+        return sim.validatePlacement(template, xMilli, yMilli, human.id)
+    }
+
+    /**
+     * Order the human builder [builderId] to raise [templateName] at
+     * (xMilli, yMilli); returns null on success or the failure reason
+     * (the same strings [validateBuild] produces). When the point
+     * lands on one of the human's own builderless construction sites
+     * of the same template, the builder instead RESUMES that site.
+     */
+    fun orderBuild(builderId: Int, templateName: String, xMilli: Long, yMilli: Long): String? {
+        val b = humanBuilder(builderId) ?: return "not your builder"
+        val template = buildableStructures(builderId)
+            .firstOrNull { it.name.equals(templateName, ignoreCase = true) }
+            ?: return "this builder cannot raise $templateName"
+        // Resume: an own site of this template whose footprint covers
+        // the point (or whose centre is within its radius) and which
+        // has no builder — send this builder back to it.
+        val resume = sim.entities.firstOrNull { site ->
+            site.alive && site.ownerId == human.id && site.underConstruction &&
+                site.constructionBuilderId < 0 &&
+                site.template.name.equals(template.name, ignoreCase = true) &&
+                distMilli(xMilli, yMilli, site.xMilli, site.yMilli) <= site.radiusMilli
+        }
+        if (resume != null) {
+            return if (sim.assignBuilder(b, resume)) null else "cannot assign builder"
+        }
+        val reason = validateBuild(builderId, templateName, xMilli, yMilli)
+        if (reason != null) return reason
+        return if (sim.placeConstruction(human, b, template, xMilli, yMilli) != null) {
+            null
+        } else {
+            "placement failed"
+        }
+    }
+
+    /** Cancel the human's construction site [siteId] (kernel refund rules). Returns success. */
+    fun orderCancelConstruction(siteId: Int): Boolean {
+        val site = sim.entity(siteId) ?: return false
+        return sim.cancelConstruction(human, site)
+    }
+
+    /**
+     * Order the human builder [builderId] to repair the human
+     * structure [structureId]; returns null on success or a reason.
+     */
+    fun orderRepair(builderId: Int, structureId: Int): String? {
+        val b = humanBuilder(builderId) ?: return "not your builder"
+        val target = sim.entity(structureId) ?: return "no such structure"
+        if (!target.isStatic || target.ownerId != human.id) return "not your structure"
+        return if (sim.orderRepair(b, target)) null else "cannot repair that"
     }
 
     // ------------------------------------------------------------ production
@@ -396,11 +710,66 @@ class GameSession(
         if (!f.isStatic || f.ownerId != human.id) return emptyList()
         return sim.factoryQueueItems(f).map { item ->
             QueueEntryView(
-                templateName = item.template.name,
+                templateName = item.displayName,
                 remainingTicks = item.remainingTicks,
-                totalTicks = rescaleTicks(item.template.buildTimeTicks, ticksPerSecond)
+                totalTicks = rescaleTicks(
+                    item.template?.buildTimeTicks ?: item.upgrade?.buildTimeTicks ?: 0,
+                    ticksPerSecond
+                ),
+                isResearch = item.upgrade != null
             )
         }
+    }
+
+    // ------------------------------------------------------------ slice 20: superweapon + research orders
+
+    /**
+     * Launch the human superweapon structure [structureId]'s weapon
+     * at (xMilli, yMilli). Returns false when the structure is not
+     * the human's, not a superweapon, unfinished, or not charged
+     * (see [Simulation.fireSuperweapon]).
+     */
+    fun orderLaunchSuperweapon(structureId: Int, xMilli: Long, yMilli: Long): Boolean {
+        val s = sim.entity(structureId) ?: return false
+        if (!s.isStatic || s.ownerId != human.id) return false
+        return sim.fireSuperweapon(human, s, xMilli, yMilli)
+    }
+
+    /** The human factory [factoryId]'s research options with live state (empty when not a human factory). */
+    fun researchOptions(factoryId: Int): List<ResearchOptionView> {
+        val f = sim.entity(factoryId) ?: return emptyList()
+        if (!f.alive || !f.isStatic || f.ownerId != human.id) return emptyList()
+        return sim.researchOptions(f).map { option ->
+            val stats = db.research.upgrade(option.upgradeName)
+            val key = option.upgradeName.lowercase()
+            val researched = when (option.scope) {
+                zhe.sim.ResearchScope.PLAYER -> key in human.researchedUpgrades
+                zhe.sim.ResearchScope.OBJECT -> key in f.objectUpgrades
+            }
+            val queued = when (option.scope) {
+                zhe.sim.ResearchScope.PLAYER -> sim.entities.any { e ->
+                    e.alive && e.ownerId == human.id &&
+                        e.factoryQueue.any { it.upgrade?.name?.lowercase() == key }
+                }
+                zhe.sim.ResearchScope.OBJECT ->
+                    f.factoryQueue.any { it.upgrade?.name?.lowercase() == key }
+            }
+            ResearchOptionView(
+                upgradeName = option.upgradeName,
+                cost = stats?.buildCost ?: 0,
+                totalTicks = rescaleTicks(stats?.buildTimeTicks ?: 0, ticksPerSecond),
+                scope = option.scope.name,
+                researched = researched,
+                queued = queued
+            )
+        }
+    }
+
+    /** Enqueue research of [upgradeName] at the human factory [factoryId] (kernel rules apply). */
+    fun enqueueResearch(factoryId: Int, upgradeName: String): Boolean {
+        val f = sim.entity(factoryId) ?: return false
+        if (!f.alive || !f.isStatic || f.ownerId != human.id) return false
+        return sim.enqueueResearch(human, f, upgradeName)
     }
 
     /** Set the rally point for units produced by the human factory [factoryId]. */
@@ -413,14 +782,24 @@ class GameSession(
 
     // ------------------------------------------------------------ snapshot
 
-    private fun playerView(p: SimPlayer): PlayerView = PlayerView(
-        id = p.id,
-        name = p.name,
-        cash = p.cash,
-        combatUnitCount = sim.combatUnitsOf(p.id).size,
-        structureCount = sim.structuresOf(p.id).size,
-        eliminated = sim.isEliminated(p.id)
-    )
+    private fun playerView(p: SimPlayer): PlayerView {
+        val power = sim.powerState(p.id)
+        return PlayerView(
+            id = p.id,
+            name = p.name,
+            cash = p.cash,
+            combatUnitCount = sim.combatUnitsOf(p.id).size,
+            structureCount = sim.structuresOf(p.id).size,
+            eliminated = sim.isEliminated(p.id),
+            powerProduced = power.produced,
+            powerUsed = power.used,
+            lowPower = powerEnabled && power.lowPower,
+            researchedUpgrades = db.research.upgrades.values
+                .filter { it.name.lowercase() in p.researchedUpgrades }
+                .map { it.name }
+                .toSet()
+        )
+    }
 
     /**
      * Build the immutable presentation snapshot. Also advances the
@@ -430,9 +809,21 @@ class GameSession(
      * after stepping.
      */
     fun snapshot(): GameSnapshot {
+        // Slice 16: fold every Fire event appended since the previous
+        // snapshot into the last-fired table (read-only; the kernel's
+        // log is append-only, so the cursor visits each event once).
+        val events = sim.events
+        while (fireEventCursor < events.size) {
+            val ev = events[fireEventCursor++]
+            if (ev is SimEvent.Fire) lastFiredTickById[ev.shooterId] = ev.tick
+        }
+        val tickDelta = if (lastSnapshotTick < 0) 1 else maxOf(1, tick - lastSnapshotTick)
+        lastSnapshotTick = tick
         val views = ArrayList<EntityView>(sim.entities.size)
         for (e in sim.entities) {
             if (!e.alive) continue
+            var moving = false
+            var speedMilliPerTick = 0L
             if (!e.isStatic) {
                 val prev = lastPositions[e.id]
                 if (prev != null && (prev.first != e.xMilli || prev.second != e.yMilli)) {
@@ -440,9 +831,13 @@ class GameSession(
                         (e.yMilli - prev.second).toDouble(),
                         (e.xMilli - prev.first).toDouble()
                     ).toFloat()
+                    val d = distMilli(prev.first, prev.second, e.xMilli, e.yMilli)
+                    moving = d > 0
+                    speedMilliPerTick = d / tickDelta
                 }
                 lastPositions[e.id] = e.xMilli to e.yMilli
             }
+            val target = if (e.targetId >= 0) sim.entity(e.targetId)?.takeIf { it.alive } else null
             val maxHp = e.template.maxHealthMilli
             val permille = if (maxHp != null && maxHp > 0) {
                 (e.healthMilli * 1000L / maxHp).toInt().coerceIn(0, 1000)
@@ -460,7 +855,16 @@ class GameSession(
                 healthPermille = permille,
                 radiusMilli = e.radiusMilli,
                 isStructure = e.isStatic,
-                selectable = e.ownerId == human.id
+                selectable = e.ownerId == human.id,
+                moving = moving,
+                speedMilliPerTick = speedMilliPerTick,
+                lastFiredTick = lastFiredTickById[e.id] ?: -1,
+                targetXMilli = target?.xMilli,
+                targetYMilli = target?.yMilli,
+                constructionPermille = e.constructionProgressPermille,
+                superweaponChargePermille =
+                    if (e.template.superweapon != null) sim.superweaponChargePermille(e) else -1,
+                superweaponReady = e.template.superweapon != null && sim.superweaponReady(e)
             )
         }
         return GameSnapshot(
