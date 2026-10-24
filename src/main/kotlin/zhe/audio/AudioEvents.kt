@@ -274,6 +274,27 @@ class ArchiveIndex private constructor(
     val stemCount: Int get() = byStem.size
 
     companion object {
+        /**
+         * Slice 19: the same index over any [BigSource] (streamed
+         * archives included) — the Android audio path opens its audio
+         * archives streamed, so it cannot build [BigArchive] pairs.
+         * Entry names alone build the index; no bytes are read here.
+         */
+        fun ofSources(archives: List<Pair<String, zhe.big.BigSource>>): ArchiveIndex {
+            val byStem = LinkedHashMap<String, MutableList<FileHit>>()
+            val byName = LinkedHashMap<String, MutableList<FileHit>>()
+            for ((archiveName, arc) in archives) {
+                for (e in arc.entries) {
+                    val hit = FileHit(archiveName, e.name, e.size)
+                    val base = e.name.substringAfterLast('\\').substringAfterLast('/')
+                    byName.getOrPut(base.lowercase()) { ArrayList() } += hit
+                    val stem = base.substringBeforeLast('.', base)
+                    byStem.getOrPut(stem.lowercase()) { ArrayList() } += hit
+                }
+            }
+            return ArchiveIndex(archives.map { it.first }, byStem, byName)
+        }
+
         fun of(archives: List<Pair<String, BigArchive>>): ArchiveIndex {
             val byStem = LinkedHashMap<String, MutableList<FileHit>>()
             val byName = LinkedHashMap<String, MutableList<FileHit>>()

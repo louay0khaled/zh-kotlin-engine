@@ -22,6 +22,9 @@ import zhe.sim.TemplateDb
  *  - CREATE   <- produced template's `VoiceCreate` (UnitSpecificSounds)
  *  - SUPPLY   <- MiscAudio `MoneyDepositSound` semantic mapping
  *  - PRODUCE  <- MiscAudio `MoneyWithdrawSound` semantic mapping
+ *  - CONSTRUCT<- ConstructionPlaced -> SoundEffects `PlaceBuilding`;
+ *                ConstructionCompleted -> the owner's builder voice
+ *                (DozerUSA / DozerChina / Worker `VoiceBuildComplete`)
  *  - MATCH_END<- Speech.ini DialogEvents `Eva<faction>_Victory/_Defeat`
  *                (faction token: America -> USA, per the EvaUSA_* names)
  *
@@ -169,6 +172,39 @@ class AudioDirector(
             is SimEvent.Intercept -> unmappedEvents++
             is SimEvent.PathFailed -> unmappedEvents++
             is SimEvent.ProduceRejected -> unmappedEvents++
+            // Slice 19 construction cues, all from the real data:
+            // placing a foundation plays the SoundEffects
+            // `PlaceBuilding` event; a completed structure plays its
+            // owner's builder voice (the Voice.ini build-complete
+            // lines are per faction: DozerUSA / DozerChina /
+            // Worker). Cancellation has no event anywhere in the
+            // data — counted, not faked.
+            is SimEvent.ConstructionPlaced -> {
+                emit(ev.tick, "CONSTRUCT", "PlaceBuilding", ev.siteId, "CONSTRUCT_PLACE")
+            }
+            is SimEvent.ConstructionCompleted -> {
+                val faction = playerFaction(ev.playerId)
+                val eventName = when {
+                    faction.equals("America", true) -> "DozerUSAVoiceBuildComplete"
+                    faction.equals("China", true) -> "DozerChinaVoiceBuildComplete"
+                    faction.equals("GLA", true) -> "WorkerVoiceBuildComplete"
+                    else -> null
+                }
+                if (eventName == null) noSound("CONSTRUCT_COMPLETE_NO_FACTION")
+                else emit(ev.tick, "CONSTRUCT", eventName, ev.siteId, "CONSTRUCT_COMPLETE")
+            }
+            is SimEvent.ConstructionCancelled -> unmappedEvents++
+            // Slice 20 events: the launch has real per-weapon fire
+            // sounds in the data (the firing weapons' FireSound) but
+            // those ride the Fire-event path in retail, which the
+            // kernel's scheduled impacts do not synthesize; the
+            // charge/research events name no sound anywhere in the
+            // loaded data either. All four are counted unmapped —
+            // never substituted with an invented cue.
+            is SimEvent.SuperweaponCharged -> unmappedEvents++
+            is SimEvent.SuperweaponLaunched -> unmappedEvents++
+            is SimEvent.ResearchStarted -> unmappedEvents++
+            is SimEvent.ResearchCompleted -> unmappedEvents++
         }
     }
 
