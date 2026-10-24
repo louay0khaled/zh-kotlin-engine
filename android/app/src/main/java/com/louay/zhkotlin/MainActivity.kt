@@ -15,6 +15,17 @@ import android.view.ViewGroup
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import zhe.audio.ArchiveIndex
+import zhe.audio.AudioCue
+import zhe.audio.AudioData
+import zhe.audio.AudioResolver
+import zhe.big.BigSource
+import zhe.game.FactionKit
+import zhe.game.Factions
+import zhe.map.MapCensus
+import zhe.map.MapInfo
+import zhe.render3d.SceneCache
+import zhe.sim.IniPatchLayer
 import java.io.File
 
 /**
@@ -56,7 +67,36 @@ class MainActivity : Activity() {
     private lateinit var modeButton: Button
     private lateinit var batteryButton: Button
     private lateinit var playButton: Button
+    private lateinit var skirmishButton: Button
     private var packets: List<RenderPacket> = emptyList()
+
+    /**
+     * Slice 18: the skirmish setup state. The census is built once
+     * from the device's own MapsZH.big (background thread, cached to
+     * filesDir as TSV + a fingerprint sidecar); the setup dialog
+     * picks from it. [skirmishMaps] is null until the first build
+     * lands — tapping setup before then says so in the status.
+     */
+    @Volatile
+    private var skirmishMaps: List<MapInfo>? = null
+
+    /**
+     * Slice 21: whether the Community Patch archive was seen in the
+     * game folders at the last load — the setup dialog shows the data
+     * layer a skirmish will run on before the match starts.
+     */
+    @Volatile
+    private var patchArchivePresent: Boolean = false
+    private var skirmishHumanId: String = "America"
+    private var skirmishEnemyId: String = "GLA"
+    private var skirmishMapEntry: String? = null
+
+    /** One skirmish load request: null = the quick pre-built Tundra match. */
+    private data class SkirmishChoice(
+        val mapEntry: String,
+        val humanKit: FactionKit,
+        val aiKit: FactionKit
+    )
     private var packetIndex = 0
     private var loadThread: Thread? = null
 
@@ -114,6 +154,12 @@ class MainActivity : Activity() {
         bar.addView(playButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         bar.addView(batteryButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f))
         root.addView(bar)
+
+        skirmishButton = Button(this).apply {
+            text = "Skirmish setup…"
+            setOnClickListener { onSkirmishSetup() }
+        }
+        root.addView(skirmishButton)
 
         statusView = TextView(this).apply {
             textSize = 13f
@@ -442,6 +488,138 @@ class MainActivity : Activity() {
         return null
     }
 
+    // ------------------------------------------------------------ skirmish setup (slice 18)
+
+    /**
+     * Build the map census from the device's own MapsZH.big (runs on
+     * the load thread): a cached TSV + fingerprint sidecar is reused
+     * when the archive is unchanged; otherwise every `.map` entry is
+     * parsed through the real engine and the skirmish subset (maps
+     * with >= 2 strict Player_N_Start waypoints) is kept for the
+     * setup dialog.
+     */
+    private fun buildCensus(source: ArchiveSource, log: (String) -> Unit) {
+        val mapsArc = source.openArchive("MapsZH.big")
+        if (mapsArc == null) {
+            log("Map census: UNAVAILABLE — MapsZH.big not found")
+            return
+        }
+        val fingerprint = SceneCache.sourceFingerprint(listOf("MapsZH.big" to mapsArc))
+        val tsvFile = File(filesDir, "map-census.tsv")
+        val fpFile = File(filesDir, "map-census.fp")
+        val cachedFp = try {
+            fpFile.readText().trim()
+        } catch (e: Exception) {
+            null
+        }
+        if (cachedFp == fingerprint) {
+            val cached = try {
+                MapCensus.fromTsv(tsvFile.readText())
+            } catch (e: Exception) {
+                emptyList()
+            }
+            val sk = cached.filter { it.isSkirmish }
+            if (sk.isNotEmpty()) {
+                skirmishMaps = sk
+                log("Map census: cache hit — ${sk.size} skirmish maps")
+                return
+            }
+        }
+        val result = MapCensus.census(mapsArc)
+        val sk = result.infos.filter { it.isSkirmish }
+        skirmishMaps = sk
+        try {
+            tsvFile.writeText(MapCensus.toTsv(result.infos))
+            fpFile.writeText(fingerprint)
+        } catch (e: Exception) {
+            log("Map census: cache write failed (${e.message})")
+        }
+        log(
+            "Map census: ${result.infos.size} maps parsed, ${sk.size} skirmish maps" +
+                if (result.failures.isNotEmpty()) {
+                    " (${result.failures.size} failed: ${result.failures.joinToString(", ")})"
+                } else {
+                    ""
+                }
+        )
+    }
+
+    /** The skirmish setup dialog: faction pickers + a map picker from the census, then a skirmish load. */
+    private fun onSkirmishSetup() {
+        val maps = skirmishMaps
+        if (maps == null) {
+            statusView.text = "Map census is still building in the background — wait for the “Map census: …” line in the status, then tap Skirmish setup again."
+            return
+        }
+        if (maps.isEmpty()) {
+            statusView.text = "No skirmish maps found in MapsZH.big — check the game folder."
+            return
+        }
+        val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        // Slice 21: name the data layer up front — the match below
+        // runs on exactly this data (EngineLoader logs the same line).
+        val dataLayerView = TextView(this).apply {
+            text = if (patchArchivePresent) {
+                "Data: Community Patch (${IniPatchLayer.ARCHIVE_BASENAME}) layered over retail ZH"
+            } else {
+                "Data: retail Zero Hour (no Community Patch archive found)"
+            }
+        }
+        layout.addView(dataLayerView)
+        val humanButton = Button(this)
+        val enemyButton = Button(this)
+        val mapButton = Button(this)
+        fun refreshLabels() {
+            humanButton.text = "Your faction: $skirmishHumanId"
+            enemyButton.text = "Enemy faction: $skirmishEnemyId"
+            val entry = skirmishMapEntry ?: maps.first().entryName
+            val info = maps.firstOrNull { it.entryName == entry } ?: maps.first()
+            mapButton.text = "Map: ${info.displayName} (${info.startCount} players)"
+        }
+        refreshLabels()
+        humanButton.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle("Your faction")
+                .setItems(Factions.ALL.map { it.label }.toTypedArray()) { _, which ->
+                    skirmishHumanId = Factions.ALL[which].id
+                    refreshLabels()
+                }
+                .show()
+        }
+        enemyButton.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle("Enemy faction")
+                .setItems(Factions.ALL.map { it.label }.toTypedArray()) { _, which ->
+                    skirmishEnemyId = Factions.ALL[which].id
+                    refreshLabels()
+                }
+                .show()
+        }
+        mapButton.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle("Map (skirmish maps only)")
+                .setItems(maps.map { "${it.displayName} (${it.startCount} players)" }.toTypedArray()) { _, which ->
+                    skirmishMapEntry = maps[which].entryName
+                    refreshLabels()
+                }
+                .show()
+        }
+        layout.addView(humanButton)
+        layout.addView(enemyButton)
+        layout.addView(mapButton)
+        AlertDialog.Builder(this)
+            .setTitle("Skirmish setup — from scratch")
+            .setView(layout)
+            .setPositiveButton("Start skirmish") { _, _ ->
+                val entry = skirmishMapEntry ?: maps.first().entryName
+                val humanKit = Factions.byId(skirmishHumanId) ?: Factions.AMERICA
+                val aiKit = Factions.byId(skirmishEnemyId) ?: Factions.GLA
+                startLoad(SkirmishChoice(entry, humanKit, aiKit))
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun showSelfTestOnly(note: String) {
         val packet = EngineLoader.selfTestPacket()
         packets = listOf(packet)
@@ -451,7 +629,17 @@ class MainActivity : Activity() {
         applyCurrentPacket()
     }
 
-    private fun reloadData() {
+    private fun reloadData() = startLoad(null)
+
+    /**
+     * Slice 18: one load thread for both requests — [choice] null
+     * loads the quick pre-built Tundra match, a [SkirmishChoice]
+     * loads a from-scratch skirmish on the chosen map/factions. The
+     * map census is (re)built on the same thread whenever the game
+     * archives are reachable, so the setup dialog always offers the
+     * device's own maps.
+     */
+    private fun startLoad(choice: SkirmishChoice?) {
         if (loadThread?.isAlive == true) return
         playButton.isEnabled = false
         val extractDir = File(filesDir, "ini-extract")
@@ -497,18 +685,35 @@ class MainActivity : Activity() {
                 if (source == null) {
                     log("No game folder available — pick the Zero Hour folder (the Classic folder adds the base-game archives).")
                 } else {
+                    // Slice 21: record the data layer for the setup dialog.
+                    patchArchivePresent = source.bigNames().any {
+                        it.equals(IniPatchLayer.ARCHIVE_BASENAME, ignoreCase = true)
+                    }
                     // Slice 13, "match first": ONE pass builds the shared
                     // pieces and derives both the playable bundle and the
-                    // Tundra viewer packet (the static scene comes from
+                    // map viewer packet (the static scene comes from
                     // the disk cache when the game files are unchanged).
                     // PLAY goes live the moment this returns; the Radar
                     // Van packet (viewer-only) trails in the background.
-                    val result = EngineLoader.loadMatch(
-                        source, extractDir, File(filesDir, "scene-cache"), log
-                    )
+                    val result = if (choice != null) {
+                        EngineLoader.loadSkirmish(
+                            source, extractDir, File(filesDir, "scene-cache"),
+                            choice.mapEntry, choice.humanKit, choice.aiKit, log
+                        )
+                    } else {
+                        EngineLoader.loadMatch(
+                            source, extractDir, File(filesDir, "scene-cache"), log
+                        )
+                    }
                     game = result.bundle
-                    loaded = listOfNotNull(result.tundraPacket)
+                    loaded = listOfNotNull(result.scenePacket)
                     vanSource = source
+                    // Slice 18: the census rides along with the load.
+                    try {
+                        buildCensus(source, log)
+                    } catch (e: Exception) {
+                        log("Map census: FAILED — ${e.message}")
+                    }
                     val totalSecs = String.format(
                         java.util.Locale.US, "%.1f", (System.currentTimeMillis() - startedAt) / 1000.0
                     )
@@ -536,6 +741,15 @@ class MainActivity : Activity() {
                 // Off the critical path: the van joins the View cycle
                 // whenever it lands (see startRadarVanLoad).
                 vanSource?.let { startRadarVanLoad(it, generation) }
+                // Slice 19: audio too is off the critical path — the
+                // resolver build (streamed archives + the INI audio
+                // layer) lands whenever it lands; a match that starts
+                // before it joins the audio at its next drain once
+                // GameAudioHolder is ready (see GameActivity).
+                val g = game
+                if (g != null) {
+                    vanSource?.let { startAudioLoad(it, extractDir, g.session.human.faction, generation) }
+                }
             }
         }.apply { isDaemon = true; start() }
     }
@@ -566,6 +780,115 @@ class MainActivity : Activity() {
                     loadReport = if (loadReport.isEmpty()) extra else loadReport + "\n" + extra
                 }
                 if (van != null || extra.isNotEmpty()) refreshStatusText()
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
+    /**
+     * Slice 19: build the in-game audio layer in the background,
+     * after the match is ready (same pattern as the Radar Van): open
+     * the seven audio archives through the layered source (streamed
+     * on the files route, in-memory on SAF), parse the INI audio
+     * layer from the extract dir the match load already populated,
+     * and resolve the human faction's music track. The result lands
+     * in [GameAudioHolder]; failure or absence is reported and the
+     * game simply plays silent — audio never gates PLAY.
+     *
+     * Device-vs-probe honesty: the extract dir holds INIZH's INI
+     * only, so definitions that live solely in the base game's
+     * Default-layer INI files are absent here (the JVM probe's
+     * extract merges both layers). The ZH layer carries the
+     * definitions the match actually references, and every cue still
+     * resolves against the real archives at play time.
+     */
+    private fun startAudioLoad(
+        source: ArchiveSource,
+        extractDir: File,
+        humanFaction: String?,
+        generation: Int
+    ) {
+        Thread {
+            val aLines = mutableListOf<String>()
+            val alog: (String) -> Unit = { line -> synchronized(aLines) { aLines += line } }
+            try {
+                val names = listOf(
+                    "AudioZH.big", "AudioEnglishZH.big", "SpeechZH.big", "SpeechEnglishZH.big",
+                    "Audio.big", "AudioEnglish.big", "Speech.big", "SpeechEnglish.big", "Music.big"
+                )
+                val pairs = ArrayList<Pair<String, BigSource>>()
+                for (n in names) {
+                    try {
+                        source.openArchive(n)?.let { pairs += n to it }
+                    } catch (e: Exception) {
+                        alog("Audio: $n failed to open (${e.message})")
+                    }
+                }
+                val iniCount = extractDir.listFiles { f ->
+                    f.name.endsWith(".ini", ignoreCase = true)
+                }?.size ?: 0
+                when {
+                    pairs.isEmpty() ->
+                        alog("Audio: UNAVAILABLE — no audio archives in either folder")
+                    iniCount < 10 ->
+                        alog("Audio: UNAVAILABLE — INI extract missing ($iniCount files)")
+                    else -> {
+                        val audioData = AudioData.load(extractDir)
+                        val index = ArchiveIndex.ofSources(pairs)
+                        val resolver = AudioResolver(audioData, index)
+                        val cov = resolver.coverage()
+                        // The faction game tracks from Music.ini
+                        // (Track1 = USA_09, Track2 = GLA_09,
+                        // Track3 = CHI_09), resolved like any other
+                        // track — no hard-coded file names.
+                        val trackName = when (humanFaction) {
+                            "America" -> "Track1"
+                            "GLA" -> "Track2"
+                            "China" -> "Track3"
+                            else -> null
+                        }
+                        var musicFile: String? = null
+                        var musicEntry: String? = null
+                        if (trackName != null) {
+                            val r = resolver.resolveMusic(trackName)
+                            if (r != null && r.second != null) {
+                                musicFile = r.first
+                                musicEntry = r.second!!.entry
+                            }
+                        }
+                        val byArchive = pairs.associate { it.first.lowercase() to it.second }
+                        val clipBytes = object : ClipBytes {
+                            override fun bytesFor(cue: AudioCue): ByteArray? = try {
+                                byArchive[cue.archive.lowercase()]?.extract(cue.entry)
+                            } catch (e: Exception) {
+                                null
+                            }
+
+                            override fun bytesForEntry(archive: String, entry: String): ByteArray? = try {
+                                byArchive[archive.lowercase()]?.extract(entry)
+                            } catch (e: Exception) {
+                                null
+                            }
+                        }
+                        GameAudioHolder.install(
+                            resolver, clipBytes, musicFile, musicEntry, pairs.map { it.second }
+                        )
+                        alog(
+                            "Audio: READY — ${pairs.size} archives, " +
+                                "${cov.referencedResolved}/${cov.referencedNames} referenced events resolve" +
+                                (if (musicFile != null) ", music $musicFile" else ", no music track resolved")
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                alog("Audio: FAILED — ${e.message}")
+            }
+            runOnUiThread {
+                if (generation != loadGeneration) return@runOnUiThread
+                val extra = synchronized(aLines) { aLines.joinToString("\n") }
+                if (extra.isNotEmpty()) {
+                    loadReport = if (loadReport.isEmpty()) extra else loadReport + "\n" + extra
+                    refreshStatusText()
+                }
             }
         }.apply { isDaemon = true; start() }
     }

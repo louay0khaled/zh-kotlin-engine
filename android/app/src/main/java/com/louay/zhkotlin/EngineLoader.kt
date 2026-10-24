@@ -21,11 +21,13 @@ import zhe.render3d.TerrainBaker
 import zhe.render3d.TerrainHeightfield
 import zhe.render3d.TerrainTextureSet
 import zhe.render3d.TextureLibrary
+import zhe.render3d.UnitRig
 import zhe.render3d.W3dAnimation
 import zhe.render3d.W3dAnimationExtractor
 import zhe.render3d.W3dGeometryExtractor
 import zhe.render3d.W3dModel
 import zhe.render3d.buildModelRenderData
+import zhe.sim.IniPatchLayer
 import zhe.sim.PassabilityGrid
 import zhe.sim.SimWorld
 import zhe.sim.TemplateDb
@@ -337,7 +339,11 @@ class GameBundle(
     val humanStartWorld: Vec3,
     private val models: TemplateModels,
     private val w3dArchives: List<BigSource>,
-    private val libraries: List<TextureLibrary>
+    private val libraries: List<TextureLibrary>,
+    /** Slice 18: the match title the game screen shows (e.g. "Skirmish — Alpine Assault"). */
+    val matchTitle: String = "Skirmish — Tournament Tundra",
+    /** Slice 18: the match subtitle the game screen shows (e.g. "China (you) vs GLA (AI) — from scratch"). */
+    val matchDetail: String = "America (you) vs GLA (AI)"
 ) {
     private val modelCache = HashMap<String, ModelRenderData?>()
 
@@ -350,16 +356,110 @@ class GameBundle(
     }
 
     private fun resolveModel(templateName: String): ModelRenderData? {
+        val ex = extractedModel(templateName) ?: return null
         val ref = models.baseModelOf(templateName) ?: return null
-        val found = w3dArchives.firstNotNullOfOrNull {
-            SceneBuilder.findModelBytes(it, ref.modelName)
-        } ?: return null
-        val model = try {
-            W3dGeometryExtractor.extract(found.first, found.second)
-        } catch (e: Exception) {
-            return null
+        val data = buildModelRenderData(ex.model, libraries, ref.treeTextureName)
+        return if (data.completeMeshCount == 0) null else data
+    }
+
+    // ------------------------------------------------------------ slice 16: rigs + part geometry
+
+    /** One extracted model file: its archive entry name, raw bytes (for the animation extractor) and decoded model. */
+    private class ExtractedModel(val entryName: String, val bytes: ByteArray, val model: W3dModel)
+
+    private val extractedCache = HashMap<String, ExtractedModel?>()
+
+    /**
+     * The template's extracted W3D model, decoded once and retained
+     * for the bundle's lifetime: slice 16's pose composition reads
+     * the pivot hierarchy every frame, so (unlike slice 12-15, which
+     * could drop the model after building triangles) the model is
+     * part of the working set now. Models are metadata-small (pivots
+     * + mesh arrays); the archives behind them stay streamed.
+     */
+    private fun extractedModel(templateName: String): ExtractedModel? = synchronized(extractedCache) {
+        if (extractedCache.containsKey(templateName)) return extractedCache[templateName]
+        val ref = models.baseModelOf(templateName)
+        val found = ref?.let { r ->
+            w3dArchives.firstNotNullOfOrNull { SceneBuilder.findModelBytes(it, r.modelName) }
         }
-        val data = buildModelRenderData(model, libraries, ref.treeTextureName)
+        val ex = if (found == null) {
+            null
+        } else {
+            try {
+                ExtractedModel(found.first, found.second, W3dGeometryExtractor.extract(found.first, found.second))
+            } catch (e: Exception) {
+                null
+            }
+        }
+        extractedCache[templateName] = ex
+        ex
+    }
+
+    /** The extracted W3D model behind a template (slice-16 pose composition), or null. */
+    fun model3dFor(templateName: String): W3dModel? = extractedModel(templateName)?.model
+
+    private val rigCache = HashMap<String, UnitRig?>()
+
+    /** The template's animation rig (slice 16), built once and cached; null when it has no model. */
+    fun rigFor(templateName: String): UnitRig? = synchronized(rigCache) {
+        if (rigCache.containsKey(templateName)) return rigCache[templateName]
+        val rig = buildRig(templateName)
+        rigCache[templateName] = rig
+        rig
+    }
+
+    private fun buildRig(templateName: String): UnitRig? {
+        val ex = extractedModel(templateName) ?: return null
+        val anims = try {
+            W3dAnimationExtractor.extract(ex.entryName, ex.bytes)
+        } catch (e: Exception) {
+            emptyList()
+        }
+        // The rig's clip is the model file's OWN animation for this
+        // hierarchy (measured: at most one exists per vehicle
+        // hierarchy); an exact name match wins when several qualify.
+        val clip = anims
+            .filter { it.hierarchyName.equals(ex.model.hierarchyName, ignoreCase = true) && it.channels.isNotEmpty() }
+            .sortedByDescending { it.name.equals(ex.model.hierarchyName, ignoreCase = true) }
+            .firstOrNull()
+        return UnitRig.build(ex.model, clip)
+    }
+
+    private val partCache = HashMap<String, ModelRenderData?>()
+
+    /**
+     * Geometry for one planner key: a plain template name resolves
+     * the whole bind-pose model (the slice-14 path); a slice-16 part
+     * key ("template#body" / "template#part<pivot>") resolves that
+     * rig part's static geometry — its meshes only, still in bind
+     * model space; the composer's delta matrix moves them per frame.
+     */
+    fun geometryFor(key: String): ModelRenderData? {
+        val hash = key.indexOf('#')
+        if (hash < 0) return modelFor(key)
+        return synchronized(partCache) {
+            if (partCache.containsKey(key)) return partCache[key]
+            val data = buildPartData(key.substring(0, hash), key.substring(hash + 1))
+            partCache[key] = data
+            data
+        }
+    }
+
+    private fun buildPartData(templateName: String, selector: String): ModelRenderData? {
+        val rig = rigFor(templateName) ?: return null
+        val part = when {
+            selector == "body" -> rig.bodyPart
+            selector.startsWith("part") ->
+                rig.movingParts.firstOrNull { it.pivotIndex == selector.drop(4).toIntOrNull() }
+            else -> null
+        } ?: return null
+        val ex = extractedModel(templateName) ?: return null
+        val ref = models.baseModelOf(templateName) ?: return null
+        val data = buildModelRenderData(
+            ex.model, libraries, ref.treeTextureName,
+            onlyMeshes = part.meshNames
+        )
         return if (data.completeMeshCount == 0) null else data
     }
 }
@@ -391,21 +491,23 @@ object EngineLoader {
         return result
     }
 
-    private var modelsCacheDir: String? = null
+    private var modelsCacheKey: String? = null
     private var modelsCache: TemplateModels? = null
 
     /**
      * [TemplateModels] for an extracted-INI dir, loaded once and shared
      * by the viewer scene and the match bundle (slice 12 loaded it twice,
-     * once per consumer, on the phone's critical path).
+     * once per consumer, on the phone's critical path). Slice 21: the
+     * Community Patch layer is part of the cache key — a patched model
+     * resolution must never be served to a retail load or vice versa.
      */
-    private fun templateModels(iniExtractDir: File): TemplateModels {
-        val key = iniExtractDir.absolutePath
+    private fun templateModels(iniExtractDir: File, patch: IniPatchLayer?): TemplateModels {
+        val key = iniExtractDir.absolutePath + if (patch != null) "|patch" else "|retail"
         val cached = modelsCache
-        if (cached != null && modelsCacheDir == key) return cached
-        val loaded = TemplateModels.load(iniExtractDir)
+        if (cached != null && modelsCacheKey == key) return cached
+        val loaded = TemplateModels.load(iniExtractDir, patch?.patchObjectDocs ?: emptyList())
         modelsCache = loaded
-        modelsCacheDir = key
+        modelsCacheKey = key
         return loaded
     }
 
@@ -483,7 +585,7 @@ object EngineLoader {
 
     /**
      * The outcome of the unified match-first load (slice 13): the
-     * playable bundle and the Tundra viewer packet are DERIVED from a
+     * playable bundle and the map viewer packet are DERIVED from a
      * single pass over the archives — one archive-open pass, one map
      * parse, one INI load, one static scene — instead of the slice-12
      * sequence (viewer load, then a whole second load for the match)
@@ -494,7 +596,7 @@ object EngineLoader {
      */
     class LoadResult(
         val bundle: GameBundle?,
-        val tundraPacket: RenderPacket?,
+        val scenePacket: RenderPacket?,
         /** True when the static scene came from the on-disk scene cache. */
         val cacheHit: Boolean
     )
@@ -515,12 +617,89 @@ object EngineLoader {
      * Memory profile (slice 11): direct-file sources stream every
      * archive from disk; the SAF fallback still parses whole byte
      * arrays, the only route content streams allow.
+     *
+     * Slice 18: this is the QUICK path — the pre-built Tournament
+     * Tundra match (America vs GLA, legacy setup). The generalized
+     * path is [loadSkirmish]; both share [loadMatchInternal], which
+     * is the only code that opens archives, parses the map, bakes the
+     * terrain, or builds the scene.
      */
     fun loadMatch(
         source: ArchiveSource,
         iniExtractDir: File,
         cacheDir: File,
         log: (String) -> Unit
+    ): LoadResult = loadMatchInternal(
+        source, iniExtractDir, cacheDir, log,
+        mapEntryName = "Tournament Tundra.map",
+        cacheFileName = SceneCache.fileNameForMap("Tournament Tundra.map"),
+        sceneLabel = "Tournament Tundra",
+        packetId = "tundra",
+        matchTitle = "Skirmish — Tournament Tundra",
+        matchDetail = "America (you) vs GLA (AI)",
+        readyLine = "Play match: READY — America (you) vs GLA (AI), Tournament Tundra",
+        sessionBuilder = { db, world, grid -> GameSession(db, world, grid, powerEnabled = true) }
+    )
+
+    /**
+     * Slice 18: the skirmish path — a from-scratch match on ANY
+     * census map, with the chosen factions. The map's static scene
+     * caches under its own per-map file
+     * ([SceneCache.fileNameForMap]); the session starts from the
+     * factions' kits only (command center + builder + starting cash
+     * at the map's real starts), the retail skirmish opening.
+     */
+    fun loadSkirmish(
+        source: ArchiveSource,
+        iniExtractDir: File,
+        cacheDir: File,
+        mapEntryName: String,
+        humanKit: zhe.game.FactionKit,
+        aiKit: zhe.game.FactionKit,
+        log: (String) -> Unit
+    ): LoadResult {
+        val display = mapEntryName.removeSuffix(".map").removeSuffix(".MAP")
+        return loadMatchInternal(
+            source, iniExtractDir, cacheDir, log,
+            mapEntryName = mapEntryName,
+            cacheFileName = SceneCache.fileNameForMap(mapEntryName),
+            sceneLabel = display,
+            packetId = "skirmish",
+            matchTitle = "Skirmish — $display",
+            matchDetail = "${humanKit.label} (you) vs ${aiKit.label} (AI) — from scratch",
+            readyLine = "Play match: READY — ${humanKit.label} (you) vs ${aiKit.label} (AI), $display (from scratch)",
+            sessionBuilder = { db, world, grid ->
+                // Slice 20: on-device matches opt the AI into its
+                // kit's superweapon (final build goal) and research
+                // list; scripted probes keep both off (digest safety).
+                GameSession(
+                    db, world, grid, humanKit = humanKit, aiKit = aiKit, powerEnabled = true,
+                    aiSuperweapon = true, aiResearchList = aiKit.researchList
+                )
+            }
+        )
+    }
+
+    /**
+     * The shared one-pass match load behind [loadMatch] and
+     * [loadSkirmish]: one archive-open pass, one map parse, one INI
+     * load, one static scene (from the per-map [SceneCache] file when
+     * the source fingerprint still matches), and one session built
+     * fresh from the real archives by [sessionBuilder].
+     */
+    private fun loadMatchInternal(
+        source: ArchiveSource,
+        iniExtractDir: File,
+        cacheDir: File,
+        log: (String) -> Unit,
+        mapEntryName: String,
+        cacheFileName: String,
+        sceneLabel: String,
+        packetId: String,
+        matchTitle: String,
+        matchDetail: String,
+        readyLine: String,
+        sessionBuilder: (TemplateDb, SimWorld, PassabilityGrid) -> GameSession
     ): LoadResult {
         log("Sources: ${source.describe()} — ${source.fileCount} files, ${source.bigCount} .big: ${source.bigNames().joinToString(", ")}")
         val ctx = LoadContext(source, log)
@@ -542,28 +721,54 @@ object EngineLoader {
             if (texArcs.isEmpty()) missing += "a terrain texture archive (TexturesZH.big / TerrainZH.big / Terrain.big)"
             if (libraries.isEmpty()) missing += "a model texture archive (TexturesZH.big / Textures.big)"
             if (missing.isNotEmpty()) {
-                log("Tundra scene: UNAVAILABLE — missing ${missing.joinToString(", ")}")
+                log("$sceneLabel scene: UNAVAILABLE — missing ${missing.joinToString(", ")}")
                 log("Play match: UNAVAILABLE — missing ${missing.joinToString(", ")}")
                 return LoadResult(null, null, false)
             }
             val inizhArc = inizh!!
+
+            // Slice 21: the Community Patch INI layer — detected by
+            // base name in either game folder (the layered source
+            // resolves it like every other archive), parsed once here,
+            // and layered over the retail INI by TemplateDb /
+            // TemplateModels below. The layer's documents are held in
+            // memory; the archive handle is released right away.
+            val patchArc = ctx.arc(IniPatchLayer.ARCHIVE_BASENAME)
+            val patchLayer = patchArc?.let { arc ->
+                timed(log, "parse Community Patch INI layer") { IniPatchLayer.fromArchive(arc) }
+            }
+            if (patchLayer != null) {
+                log(
+                    "Community Patch: active — ${patchLayer.totalIniEntries} INI entries " +
+                        "layered over retail (${patchLayer.consumedIniEntries} feed the simulation)"
+                )
+            } else {
+                log("Community Patch: absent — retail data")
+            }
+            ctx.evictArc(IniPatchLayer.ARCHIVE_BASENAME)
 
             // Fingerprint of everything the static scene derives from,
             // computed from the archives actually opened (the layered
             // source already resolved which folder serves each one, and
             // streamed archives contribute their index only). Any
             // changed game file invalidates the scene cache below.
+            // Slice 21: the patch archive joins the fingerprint when
+            // present — the layer is INI-only, but the census proved
+            // it changes at least one placed prop's resolved model
+            // (chainlinkfence01), so a scene baked under one data
+            // layer must not be served under the other.
             val fingerprint = SceneCache.sourceFingerprint(
                 listOf(
                     "MapsZH.big", "INIZH.big", "W3DZH.big", "W3D.big",
                     "TexturesZH.big", "Textures.big", "TerrainZH.big", "Terrain.big"
-                ).mapNotNull { name -> ctx.arc(name)?.let { arc -> name to arc } }
+                ).mapNotNull { name -> ctx.arc(name)?.let { arc -> name to arc } } +
+                    listOfNotNull(patchArc?.let { arc -> IniPatchLayer.ARCHIVE_BASENAME to arc })
             )
 
             step = "parse map"
             val mapEntry = maps!!.entries.firstOrNull {
-                basename(it.name).equals("Tournament Tundra.map", ignoreCase = true)
-            } ?: throw IllegalStateException("'Tournament Tundra.map' entry not found in MapsZH.big")
+                basename(it.name).equals(mapEntryName, ignoreCase = true)
+            } ?: throw IllegalStateException("'$mapEntryName' entry not found in MapsZH.big")
             val map = timed(log, "parse map") { ZhMap.parse(maps!!.extract(mapEntry)) }
             // The map is parsed; the 40 MB archive index can go
             // before the heavy phases start.
@@ -573,12 +778,12 @@ object EngineLoader {
 
             step = "load INI data"
             extractIni(inizhArc, iniExtractDir)
-            val db = timed(log, "load INI data (TemplateDb)") { TemplateDb.load(iniExtractDir) }
-            val models = templateModels(iniExtractDir)
+            val db = timed(log, "load INI data (TemplateDb)") { TemplateDb.load(iniExtractDir, patchLayer) }
+            val models = templateModels(iniExtractDir, patchLayer)
 
             // ---- static scene: disk cache first, full build on a miss ----
             step = "build scene"
-            val cacheFile = File(cacheDir, "tundra-static-scene.bin")
+            val cacheFile = File(cacheDir, cacheFileName)
             var staticTris: List<RenderTri>? = null
             var terrainTriCount = 0
             var placedCount = 0
@@ -595,8 +800,13 @@ object EngineLoader {
                 ctx.evictArc("INIZH.big"); inizh = null
             } else {
                 var texSet: TerrainTextureSet? = TerrainTextureSet(texArcs, inizhArc)
-                val bake = timed(log, "bake terrain") { TerrainBaker.bake(map.blendTile!!, texSet!!, pixelsPerCell = 4) }
-                val terrainTris = heightfield.buildTriangles(bake.atlas)
+                // Slice 15: guttered atlas (each cell ringed by its own
+                // edge texels) against the diamond-seam bleed; the mesh
+                // UVs are built with the matching layout.
+                val bake = timed(log, "bake terrain") {
+                    TerrainBaker.bake(map.blendTile!!, texSet!!, pixelsPerCell = 4, gutter = 1)
+                }
+                val terrainTris = heightfield.buildTriangles(bake.atlas, bake.pixelsPerCell, bake.gutter)
                 // The bake consumed the terrain archives (the largest
                 // files in the game) and the INI archive. Release them
                 // before model extraction peaks.
@@ -622,8 +832,8 @@ object EngineLoader {
             val center = Vec3(w / 2f, h / 2f, 110f)
             val radius = sqrt(w * w + h * h) / 2f
             val packet = RenderPacket(
-                id = "tundra",
-                label = "Tournament Tundra (3D scene)",
+                id = packetId,
+                label = "$sceneLabel (3D scene)",
                 detail = "$placedCount objects placed, ${tris.size} triangles (terrain $terrainTriCount)",
                 staticTris = tris,
                 model = null, anim = null,
@@ -635,7 +845,7 @@ object EngineLoader {
                 suggestedDistance = radius * 1.05f,
                 suggestedElevation = 44f
             )
-            log("Tundra scene: READY — $placedCount objects placed")
+            log("$sceneLabel scene: READY — $placedCount objects placed")
 
             // ---- the match itself, over the same parsed data ----
             step = "build match"
@@ -643,7 +853,12 @@ object EngineLoader {
             try {
                 val world = SimWorld(map)
                 val grid = PassabilityGrid.fromMap(world, db)
-                val session = timed(log, "build match (GameSession)") { GameSession(db, world, grid) }
+                val session = timed(log, "build match (GameSession)") {
+                    // Slice 17: construction + power are live in the app
+                    // (the kernel capabilities stay opt-in; the probes
+                    // keep them off, so their digests are untouched).
+                    sessionBuilder(db, world, grid)
+                }
                 val borderWorld = heightfield.borderSize * TerrainHeightfield.CELL_WORLD
                 val humanStart = world.playerStarts.entries.sortedBy { it.key }.first().value
                 val humanStartWorld = Vec3(
@@ -663,9 +878,11 @@ object EngineLoader {
                     ),
                     models = models,
                     w3dArchives = w3dList,
-                    libraries = libraries
+                    libraries = libraries,
+                    matchTitle = matchTitle,
+                    matchDetail = matchDetail
                 )
-                log("Play match: READY — America (you) vs GLA (AI), Tournament Tundra")
+                log(readyLine)
             } catch (e: OutOfMemoryError) {
                 log("Play match: FAILED at build match — out of memory")
             } catch (e: Exception) {
@@ -673,11 +890,11 @@ object EngineLoader {
             }
             return LoadResult(bundle, packet, cacheHit)
         } catch (e: OutOfMemoryError) {
-            log("Tundra scene: FAILED at $step — out of memory")
+            log("$sceneLabel scene: FAILED at $step — out of memory")
             log("Play match: FAILED at $step — out of memory")
             return LoadResult(null, null, cacheHit)
         } catch (e: Exception) {
-            log("Tundra scene: FAILED at $step — ${e.message}")
+            log("$sceneLabel scene: FAILED at $step — ${e.message}")
             log("Play match: FAILED at $step — ${e.message}")
             return LoadResult(null, null, cacheHit)
         }

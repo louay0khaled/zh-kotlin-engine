@@ -16,12 +16,20 @@ import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
+import zhe.audio.GameAudioFeed
 import zhe.game.GameSession
+import zhe.render3d.ClipKind
+import zhe.render3d.InstanceBatch
+import zhe.render3d.InstanceBatchPlanner
 import zhe.render3d.Mat4
 import zhe.render3d.RenderTri
-import zhe.render3d.transformTris
+import zhe.render3d.UnitPose
+import zhe.render3d.UnitPoseComposer
+import zhe.render3d.UnitRig
 import zhe.w3d.Vec3
 import java.util.concurrent.ConcurrentLinkedQueue
+import kotlin.math.atan2
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
@@ -66,12 +74,57 @@ class GameActivity : Activity(), GameInputListener {
     @Volatile
     private var selection: Set<Int> = emptySet()
 
+    // Slice 17: building placement mode, armed from a selected
+    // builder's panel. The ghost follows taps/drag-ends; its validity
+    // always comes from the kernel (GameSession.validateBuild) via a
+    // queued loop-thread check — the UI never guesses buildability.
+    @Volatile
+    private var placementTemplate: String? = null
+
+    @Volatile
+    private var placementBuilderId: Int = -1
+
+    @Volatile
+    private var ghostXMilli: Long = 0
+
+    @Volatile
+    private var ghostYMilli: Long = 0
+
+    @Volatile
+    private var ghostValid: Boolean = false
+
+    @Volatile
+    private var ghostReason: String? = null
+
+    // Slice 20: superweapon targeting mode, armed from a selected
+    // own superweapon structure's panel once its charge completes.
+    // The next ground tap is the strike point (GameSession
+    // .orderLaunchSuperweapon validates readiness on the loop
+    // thread — the UI never fires blind).
+    @Volatile
+    private var targetingStructureId: Int = -1
+
     @Volatile
     private var lastAction: String = ""
 
     @Volatile
     private var loopRunning = false
     private var loopThread: Thread? = null
+
+    // Slice 19: in-game audio. The feed + WAV player live on the
+    // loop thread (the feed's single-thread contract); the music
+    // player is UI-thread only. All three stay null when the
+    // background audio load has not landed (or failed): the match
+    // then plays silent, exactly as slices 12-18 did.
+    private var audioFeed: GameAudioFeed? = null
+    private var audioPlayer: AndroidAudioPlayer? = null
+    private var musicPlayer: MusicPlayer? = null
+    private var audioMatchEnded = false
+    private var musicStarted = false
+
+    @Volatile
+    private var audioMuted = false
+    private var muteButton: Button? = null
 
     private val hudHandler = Handler(Looper.getMainLooper())
     private var hudTick = 0
@@ -126,6 +179,13 @@ class GameActivity : Activity(), GameInputListener {
             setOnClickListener { onStopClicked() }
         }
         bottom.addView(stopButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        // Slice 19: master mute — one tap silences cues and music.
+        val muteBtn = Button(this).apply {
+            text = "🔊"
+            setOnClickListener { onMuteClicked() }
+        }
+        bottom.addView(muteBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        muteButton = muteBtn
         panelLayout = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val scroll = HorizontalScrollView(this)
         scroll.addView(panelLayout)
@@ -136,8 +196,8 @@ class GameActivity : Activity(), GameInputListener {
         // Static board + live-unit provider + RTS camera over the human base.
         val packet = RenderPacket(
             id = "game",
-            label = "Skirmish — Tournament Tundra",
-            detail = "America (you) vs GLA (AI)",
+            label = bundle.matchTitle,
+            detail = bundle.matchDetail,
             staticTris = bundle.staticTris,
             model = null, anim = null,
             libraries = emptyList(),
@@ -147,7 +207,14 @@ class GameActivity : Activity(), GameInputListener {
             suggestedElevation = 50f
         )
         glView.renderer.applyPacket(packet)
-        glView.renderer.dynamicProvider = { buildDynamicTris() }
+        // Slice 14: units draw through the instanced path (geometry
+        // resident per template; per-frame data is matrices only) and
+        // the bars/discs through the small overlay soup. The slice-12
+        // full-triangle rebuild is gone from the frame path.
+        glView.renderer.unitGeometry = { name -> bundle.geometryFor(name) }
+        glView.renderer.unitProvider = { buildUnitPlan() }
+        matchStartNanos = System.nanoTime()
+        glView.renderer.overlayProvider = { buildOverlayTris() }
         glView.renderer.targetX = bundle.humanStartWorld.x
         glView.renderer.targetY = bundle.humanStartWorld.y
         glView.renderer.targetZ = bundle.humanStartWorld.z
@@ -157,7 +224,14 @@ class GameActivity : Activity(), GameInputListener {
         glView.renderer.minDistance = 25f
         glView.renderer.maxDistance = bundle.focusRadius * 2.5f
         glView.gameInput = this
-        lastAction = "Match started — build units at your War Factory."
+        lastAction = if (bundle.session.humanKit != null) {
+            // Slice 18: from-scratch matches start with a command
+            // center and a builder only — the player raises the base.
+            "Match started — build your base: select your dozer and raise structures."
+        } else {
+            "Match started — build units at your War Factory."
+        }
+        setupAudio()
         requestPanelRefresh()
     }
 
@@ -165,14 +239,129 @@ class GameActivity : Activity(), GameInputListener {
         super.onResume()
         if (::glView.isInitialized) glView.onResume()
         if (::bundle.isInitialized && loopThread?.isAlive != true) startLoop()
+        // Slice 19: audio output follows the user's mute toggle, and
+        // music resumes with the match.
+        audioPlayer?.setMuted(audioMuted)
+        if (musicStarted && !audioMuted) musicPlayer?.resume()
         hudHandler.post(hudRunnable)
     }
 
     override fun onPause() {
         hudHandler.removeCallbacks(hudRunnable)
         stopLoop()
+        // Slice 19: silence output while paused (voices are dropped,
+        // not deferred — a resumed match hears only fresh cues).
+        audioPlayer?.setMuted(true)
+        musicPlayer?.pause()
         if (::glView.isInitialized) glView.onPause()
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        audioPlayer?.release()
+        audioPlayer = null
+        musicPlayer?.stop()
+        musicPlayer = null
+        super.onDestroy()
+    }
+
+    /**
+     * Slice 19: build the feed + players when the background audio
+     * load has landed. The feed's lookups read the live session (the
+     * loop thread owns both, so no synchronization is needed); the
+     * WAV player starts its output track immediately.
+     */
+    private fun setupAudio() {
+        if (!GameAudioHolder.ready) return
+        val resolver = GameAudioHolder.resolver ?: return
+        val session = bundle.session
+        audioFeed = GameAudioFeed(
+            resolver, session.db,
+            entityTemplateName = { id -> session.sim.entity(id)?.template?.name },
+            entityOwner = { id -> session.sim.entity(id)?.takeIf { it.alive }?.ownerId },
+            entityIsStructure = { id -> session.sim.entity(id)?.isStatic == true },
+            playerFaction = { id -> session.sim.players[id]?.faction },
+            humanPlayerId = session.human.id,
+            ticksPerSecond = session.ticksPerSecond
+        )
+        audioPlayer = AndroidAudioPlayer().also { it.start() }
+        musicPlayer = MusicPlayer()
+    }
+
+    /**
+     * Slice 19: one audio drain per published snapshot, on the loop
+     * thread (which owns the session and the feed): consume new
+     * kernel events, edge-detect the human's low-power flag from the
+     * snapshot, fire the match-end dialogs once, start the faction
+     * music on the first drain, then hand every queued cue to the
+     * player (bytes resolved lazily, only on a cache miss).
+     */
+    private fun drainAudio(session: GameSession) {
+        // Lazy join: the background audio load may land after the
+        // match started — pick it up at the next drain instead of
+        // playing the whole match silent.
+        if (audioFeed == null && GameAudioHolder.ready) setupAudio()
+        val feed = audioFeed ?: return
+        val player = audioPlayer ?: return
+        val clipBytes = GameAudioHolder.clipBytes ?: return
+        feed.consume(session.sim.events)
+        val snap = latest
+        if (snap != null) feed.onPowerState(snap.tick, snap.human.lowPower)
+        if (session.isOver && !audioMatchEnded) {
+            audioMatchEnded = true
+            when (session.outcome()) {
+                GameSession.Outcome.HUMAN_WON ->
+                    feed.onMatchEnd(session.tick, session.human.id, session.aiPlayer.id)
+                GameSession.Outcome.AI_WON ->
+                    feed.onMatchEnd(session.tick, session.aiPlayer.id, session.human.id)
+                else -> Unit // draws/timeouts play no dialogs
+            }
+        }
+        if (!musicStarted) {
+            musicStarted = true
+            startMusic()
+        }
+        for (cue in feed.drain()) {
+            player.play(cue) { clipBytes.bytesFor(cue) }
+        }
+    }
+
+    /**
+     * Slice 19: the human faction's music track. The JVM engine has
+     * no MP3 decoder, so the track's bytes are written once to an
+     * app-private cache file and played with MediaPlayer (the
+     * platform route), looped for the match's duration. Music is
+     * decoration: any failure here leaves the match untouched.
+     */
+    private fun startMusic() {
+        val fileName = GameAudioHolder.musicFileName ?: return
+        val entry = GameAudioHolder.musicEntryName ?: return
+        val clipBytes = GameAudioHolder.clipBytes ?: return
+        val mp = musicPlayer ?: return
+        try {
+            val dir = java.io.File(cacheDir, "audio-music").apply { mkdirs() }
+            val file = java.io.File(dir, fileName)
+            if (!file.isFile || file.length() == 0L) {
+                val bytes = clipBytes.bytesForEntry("Music.big", entry) ?: return
+                file.writeBytes(bytes)
+            }
+            runOnUiThread { if (!audioMuted) mp.playFile(file, loop = true) }
+        } catch (e: Exception) {
+            // Silent by design: see the doc comment.
+        }
+    }
+
+    /** Slice 19: master mute toggle — cues and music stop together, immediately. */
+    private fun onMuteClicked() {
+        audioMuted = !audioMuted
+        audioFeed?.muted = audioMuted
+        audioPlayer?.setMuted(audioMuted)
+        if (audioMuted) {
+            musicPlayer?.pause()
+        } else if (musicStarted) {
+            musicPlayer?.resume()
+        }
+        muteButton?.text = if (audioMuted) "🔇" else "🔊"
     }
 
     // ------------------------------------------------------------ game loop (owns the session)
@@ -205,6 +394,7 @@ class GameActivity : Activity(), GameInputListener {
                 }
                 if (stepped) {
                     latest = session.snapshot()
+                    drainAudio(session)
                     if (session.isOver) {
                         lastAction = when (session.outcome()) {
                             GameSession.Outcome.HUMAN_WON -> "VICTORY — the GLA base is destroyed."
@@ -233,12 +423,235 @@ class GameActivity : Activity(), GameInputListener {
 
     // ------------------------------------------------------------ dynamic rendering (GL thread)
 
-    private var trisCacheFor: GameSession.GameSnapshot? = null
-    private var trisCache: List<RenderTri> = emptyList()
+    private var planCacheFor: GameSession.GameSnapshot? = null
+    private var planCache: List<InstanceBatch> = emptyList()
+    private var overlayCacheFor: GameSession.GameSnapshot? = null
+    private var overlayCache: List<RenderTri> = emptyList()
 
-    private fun buildDynamicTris(): List<RenderTri> {
+    // ------------------------------------------------------------ slice 16: live animation state
+
+    /** Per-entity presentation animation state (GL thread only; never touches the session). */
+    private class EntityAnim {
+        /** Eased turret yaw, model space (0 = bind facing). Held when the unit has no target. */
+        var yaw: Float = 0f
+
+        /** Eased turret pitch (elevation, positive = muzzle up). */
+        var pitch: Float = 0f
+
+        /** Accumulated FIRE_SPIN clip phase, in clip frames. */
+        var spinFrame: Float = 0f
+    }
+
+    private val animStates = HashMap<Int, EntityAnim>()
+    private var lastPlanBuildNanos = 0L
+    private var matchStartNanos = 0L
+    private var planHasRigged = false
+
+    /**
+     * Slice 14 + 16: the frame's unit draw plan — one pose per
+     * player-owned entity (neutral map statics are part of the static
+     * board), grouped into per-template instance batches by the pure
+     * planner. No geometry is touched here: the renderer resolves each
+     * batch's key through [GameBundle.geometryFor] and uploads it
+     * once. Rig-less templates contribute exactly the slice-14 pose;
+     * a rigged unit contributes its body pose plus one pose per
+     * articulated part, the part's relative matrix composed from the
+     * snapshot's animation state (turret aim eased toward the current
+     * target, the embedded mechanism clip at its own rate).
+     *
+     * Rebuilt when the published snapshot changes; while any rigged
+     * unit is on the field it ALSO rebuilds at the authored animation
+     * rate (~30 Hz) so clips and turret easing move between sim
+     * snapshots. Display-rate frames in between reuse the cached plan.
+     */
+    private fun buildUnitPlan(): List<InstanceBatch> {
         val snap = latest ?: return emptyList()
-        if (snap === trisCacheFor) return trisCache
+        val now = System.nanoTime()
+        val animDue = planHasRigged && now - lastPlanBuildNanos >= ANIM_STEP_NANOS
+        if (snap === planCacheFor && !animDue) return planCache
+        val dtSec = if (lastPlanBuildNanos == 0L) {
+            0f
+        } else {
+            ((now - lastPlanBuildNanos) / 1e9).toFloat().coerceAtMost(0.1f)
+        }
+        lastPlanBuildNanos = now
+        val elapsedSec = (now - matchStartNanos) / 1e9
+        val poses = ArrayList<UnitPose>(snap.entities.size * 2)
+        var anyRigged = false
+        val aliveIds = HashSet<Int>()
+        for (ev in snap.entities) {
+            if (ev.ownerId < 0) continue
+            aliveIds += ev.id
+            val wp = worldPosOf(ev)
+            // Slice 17: a structure under construction rises from its
+            // ground origin — a Z-scale in the instance's model-space
+            // matrix, at the same 19 floats per instance.
+            val scaleMat = if (ev.constructionPermille < 1000) {
+                val s = (ev.constructionPermille / 1000f).coerceAtLeast(0.02f)
+                Mat4(
+                    floatArrayOf(
+                        1f, 0f, 0f, 0f,
+                        0f, 1f, 0f, 0f,
+                        0f, 0f, s, 0f,
+                        0f, 0f, 0f, 1f
+                    )
+                )
+            } else {
+                null
+            }
+            val rig = bundle.rigFor(ev.templateName)
+            val model = if (rig != null && rig.hasArticulation) bundle.model3dFor(ev.templateName) else null
+            if (rig == null || model == null || !rig.hasArticulation) {
+                poses += UnitPose(ev.templateName, wp, ev.facingRad, partMatrix = scaleMat)
+                continue
+            }
+            anyRigged = true
+            val st = animStates.getOrPut(ev.id) { EntityAnim() }
+            updateAim(ev, rig, wp, st, dtSec)
+            val clipFrame = clipFrameFor(rig, ev, snap, st, dtSec, elapsedSec)
+            val posed = UnitPoseComposer.posedPivots(model, rig, clipFrame, st.yaw, st.pitch)
+            val rel = UnitPoseComposer.partMatrices(model, rig, posed)
+            if (rig.bodyPart != null) {
+                poses += UnitPose(rig.partKey(ev.templateName, -1), wp, ev.facingRad, partMatrix = scaleMat)
+            }
+            for (part in rig.movingParts) {
+                val m = rel[part.pivotIndex] ?: continue
+                // The construction Z-scale composes outside the part's
+                // own pose so the whole model grows from the ground.
+                val composed = if (scaleMat != null) scaleMat * m else m
+                poses += UnitPose(rig.partKey(ev.templateName, part.pivotIndex), wp, ev.facingRad, partMatrix = composed)
+            }
+        }
+        if (snap !== planCacheFor) animStates.keys.retainAll(aliveIds)
+        planHasRigged = anyRigged
+        val plan = InstanceBatchPlanner.plan(poses)
+        planCacheFor = snap
+        planCache = plan
+        return plan
+    }
+
+    /**
+     * Ease the turret toward the snapshot's current target. Desired
+     * yaw is the target's world bearing minus the unit's facing (the
+     * composer's angles are model-space); pitch aims from the
+     * turret's bind height at the target's ground point plus a small
+     * body allowance, clamped to a sane gun arc. With no live target
+     * the turret HOLDS its last aim (the retail units do not snap
+     * back to center). Rates are presentation constants — the kernel
+     * has no turret-traverse model and the INI's per-module rates are
+     * not part of the loaded template data.
+     */
+    private fun updateAim(
+        ev: GameSession.EntityView,
+        rig: UnitRig,
+        wp: Vec3,
+        st: EntityAnim,
+        dtSec: Float
+    ) {
+        if (dtSec <= 0f) return
+        if (rig.yawJoints.isEmpty() && rig.pitchJoints.isEmpty()) return
+        val txm = ev.targetXMilli ?: return
+        val tym = ev.targetYMilli ?: return
+        val tx = txm / 1000f + bundle.borderWorld
+        val ty = tym / 1000f + bundle.borderWorld
+        val dx = tx - wp.x
+        val dy = ty - wp.y
+        val dh = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+        if (dh < 0.5f) return
+        if (rig.yawJoints.isNotEmpty()) {
+            val desiredYaw = wrapAngle(atan2(dy.toDouble(), dx.toDouble()).toFloat() - ev.facingRad)
+            st.yaw = approachAngle(st.yaw, desiredYaw, TURRET_YAW_RATE * dtSec)
+        }
+        if (rig.pitchJoints.isNotEmpty()) {
+            val aimZ = bundle.heightfield.heightAtWorld(tx, ty) + TARGET_AIM_LIFT
+            val pivotIdx = rig.pitchJoints.first()
+            val pivotZ = wp.z + rig.bindWorldZ(pivotIdx)
+            val desiredPitch = atan2((aimZ - pivotZ).toDouble(), dh.toDouble()).toFloat()
+                .coerceIn(MIN_PITCH_RAD, MAX_PITCH_RAD)
+            st.pitch = approach(st.pitch, desiredPitch, TURRET_PITCH_RATE * dtSec)
+        }
+    }
+
+    /**
+     * The clip frame to pose with, by the clip's measured kind:
+     * AMBIENT loops on the match clock at the clip's own rate;
+     * FIRE_SPIN accumulates phase only while the unit fired within
+     * the spin window (and holds it otherwise — the barrel coasts to
+     * a stop wherever it was); UNTRIGGERED clips never pose.
+     */
+    private fun clipFrameFor(
+        rig: UnitRig,
+        ev: GameSession.EntityView,
+        snap: GameSession.GameSnapshot,
+        st: EntityAnim,
+        dtSec: Float,
+        elapsedSec: Double
+    ): Float? {
+        val clip = rig.clip ?: return null
+        return when (rig.clipKind) {
+            ClipKind.AMBIENT -> ((elapsedSec * clip.frameRate) % clip.numFrames).toFloat()
+            ClipKind.FIRE_SPIN -> {
+                if (dtSec > 0f && ev.lastFiredTick >= 0 && snap.tick - ev.lastFiredTick <= SPIN_WINDOW_TICKS) {
+                    st.spinFrame = (st.spinFrame + dtSec * clip.frameRate) % clip.numFrames
+                }
+                st.spinFrame
+            }
+            else -> null
+        }
+    }
+
+    private fun wrapAngle(a: Float): Float {
+        val twoPi = (2.0 * Math.PI).toFloat()
+        var x = a % twoPi
+        if (x > Math.PI.toFloat()) x -= twoPi
+        if (x < -Math.PI.toFloat()) x += twoPi
+        return x
+    }
+
+    /** Move [cur] toward [target] along the shortest arc by at most [maxStep]. */
+    private fun approachAngle(cur: Float, target: Float, maxStep: Float): Float {
+        val d = wrapAngle(target - cur)
+        return when {
+            d > maxStep -> cur + maxStep
+            d < -maxStep -> cur - maxStep
+            else -> target
+        }
+    }
+
+    private fun approach(cur: Float, target: Float, maxStep: Float): Float = when {
+        target > cur + maxStep -> cur + maxStep
+        target < cur - maxStep -> cur - maxStep
+        else -> target
+    }
+
+    private companion object {
+        /** Plan rebuild cadence while rigged units are on the field: the authored clip rate (30 Hz). */
+        const val ANIM_STEP_NANOS = 33_000_000L
+
+        /** Turret yaw ease rate (rad/s), presentation constant. */
+        const val TURRET_YAW_RATE = 2.6f
+
+        /** Turret pitch ease rate (rad/s), presentation constant. */
+        const val TURRET_PITCH_RATE = 1.6f
+
+        /** Ticks after the last shot during which a FIRE_SPIN barrel keeps spinning (1.5 s at 30 Hz). */
+        const val SPIN_WINDOW_TICKS = 45
+
+        /** Aim point lift above the target's ground point (world units). */
+        const val TARGET_AIM_LIFT = 1.5f
+        const val MIN_PITCH_RAD = -0.2f
+        const val MAX_PITCH_RAD = 1.1f
+    }
+
+    /**
+     * Slice 14: the overlay soup — selection discs + health bars, the
+     * only triangles still built per snapshot. Discs draw for every
+     * selected entity (model or not); bars need the model's bounds,
+     * exactly as the slice-12 path behaved.
+     */
+    private fun buildOverlayTris(): List<RenderTri> {
+        val snap = latest ?: return emptyList()
+        if (snap === overlayCacheFor) return overlayCache
         val out = ArrayList<RenderTri>()
         val sel = selection
         for (ev in snap.entities) {
@@ -248,16 +661,60 @@ class GameActivity : Activity(), GameInputListener {
                 val own = ev.ownerId == snap.human.id
                 out += selectionDisc(wp, ev.radiusMilli / 1000f + 3f, if (own) 0xFF2ECC40.toInt() else 0xFFE83838.toInt())
             }
-            val data = bundle.modelFor(ev.templateName) ?: continue
-            val m = Mat4.translation(wp) * Mat4.rotationZ(ev.facingRad)
-            out += transformTris(data.trisModelSpace, m)
             if (ev.healthPermille < 1000 || ev.id in sel) {
+                val data = bundle.modelFor(ev.templateName) ?: continue
                 val topZ = wp.z + (data.boundsMax.z - data.boundsMin.z) + 2.5f
                 out += healthBar(wp.x, wp.y, topZ, max(ev.radiusMilli / 1000f, 4f), ev.healthPermille)
             }
+            // Slice 17: a cyan construction-progress bar riding at the
+            // structure's current (scaled) height.
+            if (ev.constructionPermille < 1000) {
+                val data = bundle.modelFor(ev.templateName)
+                if (data != null) {
+                    val topZ = wp.z +
+                        (data.boundsMax.z - data.boundsMin.z) * ev.constructionPermille / 1000f + 2.5f
+                    out += constructionBar(
+                        wp.x, wp.y, topZ, max(ev.radiusMilli / 1000f, 4f), ev.constructionPermille
+                    )
+                }
+            }
         }
-        trisCacheFor = snap
-        trisCache = out
+        // Slice 17: the placement ghost — a flat footprint quad at the
+        // ghost point, green when the kernel accepts the spot, red
+        // with the reason in the panel when it does not.
+        val pt = placementTemplate
+        if (pt != null) {
+            val r = (bundle.session.db.objectTemplate(pt)?.geometryMajorRadiusMilli ?: 10_000L) / 1000f
+            val cx = ghostXMilli / 1000f + bundle.borderWorld
+            val cy = ghostYMilli / 1000f + bundle.borderWorld
+            val z = bundle.heightfield.heightAtWorld(cx, cy) + 0.6f
+            val color = if (ghostValid) 0xFF2ECC40.toInt() else 0xFFE83838.toInt()
+            val a = Vec3(cx - r, cy - r, z)
+            val b = Vec3(cx + r, cy - r, z)
+            val c = Vec3(cx + r, cy + r, z)
+            val d = Vec3(cx - r, cy + r, z)
+            out += flatTri(a, b, c, color)
+            out += flatTri(a, c, d, color)
+        }
+        overlayCacheFor = snap
+        overlayCache = out
+        return out
+    }
+
+    /** Slice 17: like [healthBar] but cyan — construction progress, not damage. */
+    private fun constructionBar(cx: Float, cy: Float, z: Float, halfW: Float, permille: Int): List<RenderTri> {
+        val halfD = 0.9f
+        fun quad(x0: Float, x1: Float, color: Int): List<RenderTri> {
+            val a = Vec3(x0, cy - halfD, z)
+            val b = Vec3(x1, cy - halfD, z)
+            val c = Vec3(x1, cy + halfD, z)
+            val d = Vec3(x0, cy + halfD, z)
+            return listOf(flatTri(a, b, c, color), flatTri(a, c, d, color))
+        }
+        val out = ArrayList<RenderTri>(4)
+        out += quad(cx - halfW, cx + halfW, 0xFF202020.toInt())
+        val fgW = 2f * halfW * permille / 1000f
+        if (fgW > 0.05f) out += quad(cx - halfW, cx - halfW + fgW, 0xFF32C8E8.toInt())
         return out
     }
 
@@ -327,10 +784,44 @@ class GameActivity : Activity(), GameInputListener {
     private fun simMilliOf(p: Vec3): Pair<Long, Long> =
         ((p.x - bundle.borderWorld) * 1000f).toLong() to ((p.y - bundle.borderWorld) * 1000f).toLong()
 
+    /** Ask the kernel about the current ghost spot (on the loop thread), then refresh the panel. */
+    private fun refreshGhostValidity() {
+        val t = placementTemplate ?: return
+        val b = placementBuilderId
+        val gx = ghostXMilli
+        val gy = ghostYMilli
+        pendingCommands += {
+            val reason = bundle.session.validateBuild(b, t, gx, gy)
+            ghostReason = reason
+            ghostValid = reason == null
+        }
+        // Enqueued after the validity command, so the panel it computes
+        // already carries the fresh verdict.
+        requestPanelRefresh()
+    }
+
     override fun onTap(x: Float, y: Float) {
         val snap = latest ?: return
         val ground = screenToGround(x, y) ?: return
         val (mx, my) = simMilliOf(ground)
+        // Placement mode: a tap only moves the ghost.
+        if (placementTemplate != null) {
+            ghostXMilli = mx
+            ghostYMilli = my
+            refreshGhostValidity()
+            return
+        }
+        // Slice 20: targeting mode — the tap IS the strike point.
+        val swId = targetingStructureId
+        if (swId >= 0) {
+            targetingStructureId = -1
+            pendingCommands += {
+                val ok = bundle.session.orderLaunchSuperweapon(swId, mx, my)
+                lastAction = if (ok) "Superweapon launched!" else "Superweapon not ready."
+            }
+            requestPanelRefresh()
+            return
+        }
         // Nearest entity (any owner) whose body covers the tap point.
         var hit: GameSession.EntityView? = null
         var bestD2 = Long.MAX_VALUE
@@ -349,6 +840,9 @@ class GameActivity : Activity(), GameInputListener {
             h != null && h.ownerId == snap.human.id -> {
                 selection = setOf(h.id)
                 lastAction = "Selected ${h.templateName}."
+                // Slice 19: the selected template's own VoiceSelect line.
+                val selName = h.templateName
+                pendingCommands += { audioFeed?.select(bundle.session.tick, selName) }
             }
             h != null && h.ownerId == snap.ai.id -> {
                 val mobiles = ownMobiles(snap, selection)
@@ -356,8 +850,11 @@ class GameActivity : Activity(), GameInputListener {
                     val ids = mobiles
                     val targetId = h.id
                     val targetName = h.templateName
+                    // Slice 19: the lead unit's VoiceAttack ack.
+                    val ackName = snap.entities.firstOrNull { it.id == ids.first() }?.templateName
                     pendingCommands += {
                         val n = bundle.session.orderAttack(ids, targetId)
+                        if (n > 0 && ackName != null) audioFeed?.attackAck(bundle.session.tick, ackName)
                         lastAction = "Attacking $targetName ($n units)."
                     }
                 } else {
@@ -371,8 +868,11 @@ class GameActivity : Activity(), GameInputListener {
                 when {
                     mobiles.isNotEmpty() -> {
                         val ids = mobiles
+                        // Slice 19: the lead unit's VoiceMove ack.
+                        val ackName = snap.entities.firstOrNull { it.id == ids.first() }?.templateName
                         pendingCommands += {
                             val n = bundle.session.orderMove(ids, mx, my)
+                            if (n > 0 && ackName != null) audioFeed?.moveAck(bundle.session.tick, ackName)
                             lastAction = "Moving $n unit(s)."
                         }
                     }
@@ -405,6 +905,20 @@ class GameActivity : Activity(), GameInputListener {
     override fun onDragEnd(x0: Float, y0: Float, x1: Float, y1: Float) {
         overlay.rect = null
         overlay.invalidate()
+        // Slice 20: in targeting mode a drag ends as a strike tap.
+        if (targetingStructureId >= 0) {
+            onTap(x1, y1)
+            return
+        }
+        // Placement mode: a drag ends by moving the ghost to its end point.
+        if (placementTemplate != null) {
+            val ground = screenToGround(x1, y1) ?: return
+            val (mx, my) = simMilliOf(ground)
+            ghostXMilli = mx
+            ghostYMilli = my
+            refreshGhostValidity()
+            return
+        }
         val snap = latest ?: return
         val left = min(x0, x1)
         val right = max(x0, x1)
@@ -453,7 +967,26 @@ class GameActivity : Activity(), GameInputListener {
         val factoryId: Int?,
         val factoryName: String?,
         val products: List<Triple<String, Int, Int>>, // template name, cost, queued count
-        val label: String
+        val label: String,
+        // Slice 17: builder palette (template name + cost) for the
+        // selected builder, the cancel target for a selected site, and
+        // the armed placement mode's verdict.
+        val buildBuilderId: Int = -1,
+        val buildOptions: List<Pair<String, Int>> = emptyList(),
+        val siteId: Int = -1,
+        val placementTemplate: String? = null,
+        val placementValid: Boolean = false,
+        // Slice 20: the selected own structure's superweapon state
+        // (charge permille from the snapshot; -1 = not a superweapon
+        // structure) and its research options, plus the armed
+        // targeting mode's owner.
+        val swStructureId: Int = -1,
+        val swChargePermille: Int = -1,
+        val swReady: Boolean = false,
+        val research: List<GameSession.ResearchOptionView> = emptyList(),
+        val targetingId: Int = -1,
+        /** The single selected structure's id (research enqueue target). */
+        val selectedId: Int = -1
     )
 
     /** Compute panel contents on the loop thread (it owns the session), then render on the UI thread. */
@@ -462,10 +995,72 @@ class GameActivity : Activity(), GameInputListener {
         val session = bundle.session
         pendingCommands += {
             val sel = selection
-            val data = if (sel.size == 1) {
+            val armedTemplate = placementTemplate
+            val data = if (armedTemplate != null) {
+                // Slice 17: placement mode owns the panel.
+                PanelData(
+                    factoryId = null, factoryName = null, products = emptyList(),
+                    label = "Place $armedTemplate — " +
+                        (ghostReason ?: if (ghostValid) "ready" else "tap the map to preview the spot"),
+                    placementTemplate = armedTemplate,
+                    placementValid = ghostValid
+                )
+            } else if (targetingStructureId >= 0) {
+                // Slice 20: targeting mode owns the panel until the
+                // strike lands or the player cancels.
+                PanelData(
+                    factoryId = null, factoryName = null, products = emptyList(),
+                    label = "Superweapon armed — tap a target on the map",
+                    targetingId = targetingStructureId
+                )
+            } else if (sel.size == 1) {
                 val id = sel.single()
-                val products = session.productsOf(id)
-                if (products.isNotEmpty()) {
+                val view = latest?.entities?.firstOrNull { it.id == id }
+                val buildable = if (view != null && view.ownerId == session.human.id) {
+                    session.buildableStructures(id)
+                } else {
+                    emptyList()
+                }
+                when {
+                    buildable.isNotEmpty() -> PanelData(
+                        factoryId = null, factoryName = null, products = emptyList(),
+                        label = "${view?.templateName ?: "Builder"} — build:",
+                        buildBuilderId = id,
+                        buildOptions = buildable.map { it.name to it.buildCost }
+                    )
+                    view != null && view.ownerId == session.human.id && view.constructionPermille < 1000 ->
+                        PanelData(
+                            factoryId = null, factoryName = null, products = emptyList(),
+                            label = "${view.templateName} — under construction ${view.constructionPermille / 10}%",
+                            siteId = id
+                        )
+                    else -> singleSelectionPanel(session, id, view)
+                }
+            } else if (sel.isEmpty()) {
+                PanelData(null, null, emptyList(), "")
+            } else {
+                PanelData(null, null, emptyList(), "${sel.size} selected")
+            }
+            runOnUiThread { renderPanel(data) }
+        }
+    }
+
+    /** The pre-slice-17 single-selection panel: factory products or an info label. */
+    private fun singleSelectionPanel(
+        session: GameSession, id: Int, view: GameSession.EntityView?
+    ): PanelData {
+        val products = session.productsOf(id)
+        // Slice 20: research options + superweapon state ride the
+        // same panel (a structure can offer any combination).
+        val research = if (view != null && view.ownerId == session.human.id) {
+            session.researchOptions(id)
+        } else {
+            emptyList()
+        }
+        val swId = if (view != null && view.ownerId == session.human.id &&
+            view.superweaponChargePermille >= 0
+        ) id else -1
+        return if (products.isNotEmpty()) {
                     val queue = session.factoryQueue(id)
                     val name = session.sim.entity(id)?.template?.name ?: "Factory"
                     PanelData(
@@ -474,7 +1069,12 @@ class GameActivity : Activity(), GameInputListener {
                         products = products.map { t ->
                             Triple(t.name, t.buildCost, queue.count { q -> q.templateName == t.name })
                         },
-                        label = name
+                        label = name,
+                        swStructureId = swId,
+                        swChargePermille = view?.superweaponChargePermille ?: -1,
+                        swReady = view?.superweaponReady ?: false,
+                        research = research,
+                        selectedId = id
                     )
                 } else {
                     val ev = session.sim.entity(id)
@@ -486,15 +1086,15 @@ class GameActivity : Activity(), GameInputListener {
                             it.template.name
                         }
                     } ?: ""
-                    PanelData(null, null, emptyList(), label)
+                    PanelData(
+                        null, null, emptyList(), label,
+                        swStructureId = swId,
+                        swChargePermille = view?.superweaponChargePermille ?: -1,
+                        swReady = view?.superweaponReady ?: false,
+                        research = research,
+                        selectedId = id
+                    )
                 }
-            } else if (sel.isEmpty()) {
-                PanelData(null, null, emptyList(), "")
-            } else {
-                PanelData(null, null, emptyList(), "${sel.size} selected")
-            }
-            runOnUiThread { renderPanel(data) }
-        }
     }
 
     private fun renderPanel(data: PanelData) {
@@ -504,6 +1104,129 @@ class GameActivity : Activity(), GameInputListener {
                 text = data.label
                 textSize = 12.5f
                 setPadding(8, 12, 8, 8)
+            })
+        }
+        // Slice 20: targeting mode offers only cancellation; the
+        // strike itself is the next map tap (see onTap).
+        if (data.targetingId >= 0) {
+            panelLayout.addView(Button(this).apply {
+                text = "Cancel targeting"
+                setOnClickListener {
+                    targetingStructureId = -1
+                    lastAction = ""
+                    requestPanelRefresh()
+                }
+            })
+            return
+        }
+        // Slice 17: placement-mode actions.
+        val pt = data.placementTemplate
+        if (pt != null) {
+            panelLayout.addView(Button(this).apply {
+                text = "Place $pt here"
+                isEnabled = data.placementValid
+                setOnClickListener {
+                    val b = placementBuilderId
+                    val gx = ghostXMilli
+                    val gy = ghostYMilli
+                    pendingCommands += {
+                        val err = bundle.session.orderBuild(b, pt, gx, gy)
+                        if (err == null) {
+                            placementTemplate = null
+                            placementBuilderId = -1
+                            ghostReason = null
+                            lastAction = "Building $pt."
+                        } else {
+                            lastAction = "Cannot build: $err"
+                        }
+                    }
+                    requestPanelRefresh()
+                }
+            })
+            panelLayout.addView(Button(this).apply {
+                text = "Cancel"
+                setOnClickListener {
+                    placementTemplate = null
+                    placementBuilderId = -1
+                    ghostReason = null
+                    lastAction = ""
+                    requestPanelRefresh()
+                }
+            })
+            return
+        }
+        // Slice 17: a selected builder's build palette — tapping arms
+        // placement mode for that structure.
+        if (data.buildBuilderId >= 0) {
+            val builderId = data.buildBuilderId
+            for ((name, cost) in data.buildOptions) {
+                panelLayout.addView(Button(this).apply {
+                    text = "$name $$cost"
+                    setOnClickListener {
+                        placementBuilderId = builderId
+                        placementTemplate = name
+                        ghostValid = false
+                        ghostReason = "tap the map to preview the spot"
+                        lastAction = "Placing $name — tap a spot."
+                        requestPanelRefresh()
+                    }
+                })
+            }
+            return
+        }
+        // Slice 17: a selected construction site offers cancellation
+        // (the kernel refunds the un-built fraction).
+        if (data.siteId >= 0) {
+            val siteId = data.siteId
+            panelLayout.addView(Button(this).apply {
+                text = "Cancel construction (refund)"
+                setOnClickListener {
+                    pendingCommands += {
+                        val ok = bundle.session.orderCancelConstruction(siteId)
+                        lastAction = if (ok) "Construction cancelled." else "Cannot cancel."
+                    }
+                    requestPanelRefresh()
+                }
+            })
+            return
+        }
+        // Slice 20: research buttons (real cost/time from the data;
+        // researched/queued states disable the button) and the
+        // superweapon launch button (charge % until READY).
+        val researchFactoryId = data.selectedId
+        for (opt in data.research) {
+            val secs = (opt.totalTicks + 29) / 30
+            panelLayout.addView(Button(this).apply {
+                text = when {
+                    opt.researched -> "✓ ${opt.upgradeName}"
+                    opt.queued -> "Researching ${opt.upgradeName}…"
+                    else -> "Research ${opt.upgradeName} $${opt.cost} (${secs}s)"
+                }
+                isEnabled = !opt.researched && !opt.queued && researchFactoryId >= 0
+                setOnClickListener {
+                    val fid2 = researchFactoryId
+                    pendingCommands += {
+                        val ok = bundle.session.enqueueResearch(fid2, opt.upgradeName)
+                        lastAction = if (ok) "Researching ${opt.upgradeName}." else "Cannot research ${opt.upgradeName}."
+                    }
+                    requestPanelRefresh()
+                }
+            })
+        }
+        if (data.swStructureId >= 0) {
+            val swId = data.swStructureId
+            panelLayout.addView(Button(this).apply {
+                text = if (data.swReady) {
+                    "🚀 LAUNCH SUPERWEAPON"
+                } else {
+                    "Superweapon charging ${data.swChargePermille / 10}%"
+                }
+                isEnabled = data.swReady
+                setOnClickListener {
+                    targetingStructureId = swId
+                    lastAction = "Superweapon armed — tap a target."
+                    requestPanelRefresh()
+                }
             })
         }
         val fid = data.factoryId ?: return
@@ -532,9 +1255,21 @@ class GameActivity : Activity(), GameInputListener {
         }
         val secs = snap.tick / snap.ticksPerSecond
         val time = "%d:%02d".format(secs / 60, secs % 60)
+        // Slice 17: the human side's power balance; the low-power
+        // warning blinks on a one-second cadence.
+        val power = "⚡${snap.human.powerProduced}/${snap.human.powerUsed}" +
+            if (snap.human.lowPower) {
+                if (secs % 2 == 0) " ⚠ LOW POWER" else " ⚠"
+            } else {
+                ""
+            }
         val base = "$${snap.human.cash} · Units ${snap.human.combatUnitCount} · " +
-            "Structures ${snap.human.structureCount} · $time"
-        hudView.text = if (lastAction.isEmpty()) base else "$base\n$lastAction"
+            "Structures ${snap.human.structureCount} · $time · $power" +
+            if (audioMuted) " · 🔇" else ""
+        // Slice 14: the renderer's frame counters, small under the
+        // match line — the device-side numbers builds are compared by.
+        val stats = glView.renderer.frameStats.summary()
+        hudView.text = (if (lastAction.isEmpty()) base else "$base\n$lastAction") + "\n" + stats
         if (snap.outcome != GameSession.Outcome.ONGOING) {
             infoView.text = when (snap.outcome) {
                 GameSession.Outcome.HUMAN_WON -> "🏆 VICTORY"
