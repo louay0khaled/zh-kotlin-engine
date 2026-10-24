@@ -6,14 +6,97 @@ import kotlin.math.abs
 /** Minimum BASE ticks between two (re)plans of one entity (goal-change and dynamic replans); rescaled to the sim's rate. */
 private const val REPLAN_MIN_TICKS = 10
 
-/** How far (in cells) a blocked goal may be adjusted to a passable neighbour cell. */
-private const val GOAL_ADJUST_RADIUS = 2
+/**
+ * How far (in cells) a blocked goal may be adjusted to a passable
+ * neighbour cell. Slice 20, census-grounded: a placed structure
+ * blocks a footprint disc of (radius / cell + 1) cells — the
+ * AmericaSupplyCenter (radius 52 units) blocks ~6 cells, the
+ * largest faction structure (AmericaAirfield, radius 112) ~12 —
+ * while this radius was 2, so EVERY plan whose goal was a large
+ * structure's centre failed structurally (62,382 of 75,091
+ * PathFailed events in one measured BuildProbe trace targeted a
+ * single supply centre no unit could ever plan to; structure kills
+ * in earlier slices happened by chase-adjacent proximity fire in
+ * spite of it). 16 covers every faction footprint plus an
+ * adjacent-structure margin; scenery landmarks with radius > 160
+ * units stay unadjustable — their centres are genuinely
+ * unstandable, and plans to them fail honestly.
+ */
+private const val GOAL_ADJUST_RADIUS = 16
 
 /** How far (in cells) a factory's production door search reaches for a passable spawn cell. */
 private const val FACTORY_SPAWN_SEARCH_RADIUS = 4
 
 /** Sim parameter (not a template stat): rally standoff beyond a factory's radius for produced units. */
 private const val RALLY_STANDOFF_MILLI = 25_000L
+
+/** Sim parameter (slice 17, not a template stat): how far beyond the two body circles a builder may stand and still work on a site. */
+private const val BUILD_REACH_MILLI = 5_000L
+
+/** Sim parameter (slice 17, not a template stat): standoff beyond the two body circles for a builder's approach point at a site. */
+private const val BUILD_APPROACH_STANDOFF_MILLI = 2_000L
+
+/**
+ * Sim parameter (slice 20, not a template stat): base ticks without
+ * PROGRESS toward the final point of a movement leg after which the
+ * leg counts as ARRIVED. Measured root cause (slice-18 probe traces):
+ * a leg used to complete only within one tick's step of the exact
+ * point (~0.67 units for a 20 u/s unit), while the separation pass
+ * displaces crowded units by whole body radii per application — so
+ * 199 of 201 units in a crowd sat in MoveTo forever, never Idle,
+ * never staged. A radius rule cannot fix that (a unit stuck behind
+ * one row of bodies sits a full body diameter from the point, and a
+ * tolerance that large would break the builder approach precision
+ * the construction system depends on); the measured mechanism is a
+ * closing rate: inside [ARRIVAL_ZONE_MILLI] of the destination, a
+ * unit that closes at under a quarter of its free speed for a whole
+ * window is as arrived as the crowd lets it be (the slice-20
+ * reduction measured the jam's net closing at ≈3% of free speed).
+ * 150 base ticks = 5 s.
+ */
+private const val ARRIVAL_STALL_BASE_TICKS = 150
+
+/**
+ * Sim parameter (slice 20): radius around a move order's destination
+ * inside which the arrival rule applies — 100 units. The jam forms
+ * within a few body diameters of the point (census median body
+ * radius 14 units); 100 covers the goal cell plus the packed ring
+ * around it, while a unit still 100+ units out never triggers it.
+ */
+private const val ARRIVAL_ZONE_MILLI = 100_000L
+
+/**
+ * Sim parameter (slice 20): chase progress counts only when the
+ * best-so-far distance to the chased enemy improves by at least
+ * this much (0.5 units) — sub-epsilon creep and separation shuffle
+ * do not reset the drop clock of [CHASE_DROP_BASE_TICKS]. (The
+ * arrival rule uses a windowed closing-rate bar instead; see
+ * [ARRIVAL_STALL_BASE_TICKS].)
+ */
+private const val PROGRESS_EPSILON_MILLI = 500L
+
+/**
+ * Sim parameter (slice 20, not a template stat): base ticks without
+ * progress toward a chased enemy after which an attack-move drops
+ * that enemy for the rest of the order and falls back to its
+ * destination. Measured root cause (slice-18 probe traces): a unit
+ * chasing an unreachable neutral (its plan adjusts into a blocked
+ * footprint and fails) re-planned to it forever, frozen 95+ units
+ * out for 1000+ ticks. 90 base ticks = 3 s.
+ */
+private const val CHASE_DROP_BASE_TICKS = 90
+
+/**
+ * Sim parameter (slice 20): base ticks a chase's plan may keep
+ * failing (the enemy stands where no path reaches — a blocked
+ * pocket) before the chase is dropped for the rest of the order.
+ * Plan attempts are throttled to one per 15 base ticks, so 45 base
+ * ticks ≈ three consecutive failed attempts. Unlike the
+ * no-progress drop, this one has no siege exemption: a target no
+ * path can reach is unreachable however close to the destination
+ * it stands.
+ */
+private const val CHASE_FAIL_BASE_TICKS = 45
 
 /**
  * Stage-3 simulation kernel: a fixed-step, fully deterministic world of
@@ -70,6 +153,19 @@ private const val RALLY_STANDOFF_MILLI = 25_000L
  * haulers join the supply loop via [startSupplyHaul]. A destroyed
  * factory loses its queue (no refunds). Players can be announced
  * eliminated ([markEliminated]) by the AI layer's match rule.
+ *
+ * Slice 17 (this version): construction and power. Structures can be
+ * placed as construction sites ([placeConstruction]) and raised by
+ * DOZER-kindOf builders (US/China dozers stay on site; GLA structures
+ * self-complete after the worker initiates them), cancelled for the
+ * un-built fraction of their cost, and repaired by builders at the
+ * template's RepairHealthPercentPerSecond. Power is accounted per
+ * player from the templates' EnergyProduction ([powerState]); with a
+ * [PowerModel] present, a low-power side's production runs at the
+ * GameData low-energy factor and its POWERED statics hold fire. Both
+ * systems are opt-in per scenario (construction only happens through
+ * the new orders; power effects only with a model), so every earlier
+ * scenario — including both standing match digests — is bit-identical.
  *
  * Honest remaining simplifications (full list in README): projectiles
  * still home on a clear path and fizzle if the target dies first,
@@ -141,6 +237,62 @@ sealed interface SimEvent {
     data class Eliminated(val tick: Int, val playerId: Int) : SimEvent {
         override fun serialize() = "ELIMINATED t=$tick player=$playerId"
     }
+
+    /** A builder placed a structure's foundation (slice 17): full BuildCost already deducted. */
+    data class ConstructionPlaced(
+        val tick: Int, val siteId: Int, val playerId: Int, val templateName: String, val cost: Int
+    ) : SimEvent {
+        override fun serialize() =
+            "CONSTRUCTION_PLACED t=$tick site=$siteId player=$playerId template=$templateName cost=$cost"
+    }
+
+    /** A structure under construction reached full progress (slice 17): it is now a normal structure. */
+    data class ConstructionCompleted(val tick: Int, val siteId: Int, val playerId: Int, val templateName: String) : SimEvent {
+        override fun serialize() =
+            "CONSTRUCTION_COMPLETED t=$tick site=$siteId player=$playerId template=$templateName"
+    }
+
+    /** A superweapon structure's charge reached full (slice 20): it may now be launched. */
+    data class SuperweaponCharged(val tick: Int, val structureId: Int, val playerId: Int, val powerName: String) : SimEvent {
+        override fun serialize() = "SW_CHARGED t=$tick structure=$structureId player=$playerId power=$powerName"
+    }
+
+    /** A superweapon was launched at a target point (slice 20): its impacts are scheduled. */
+    data class SuperweaponLaunched(
+        val tick: Int, val structureId: Int, val playerId: Int, val powerName: String,
+        val xMilli: Long, val yMilli: Long
+    ) : SimEvent {
+        override fun serialize() =
+            "SW_LAUNCHED t=$tick structure=$structureId player=$playerId power=$powerName at=$xMilli,$yMilli"
+    }
+
+    /** A factory accepted a research order (slice 20): cost already deducted. */
+    data class ResearchStarted(
+        val tick: Int, val factoryId: Int, val playerId: Int, val upgradeName: String, val cost: Int
+    ) : SimEvent {
+        override fun serialize() =
+            "RESEARCH_STARTED t=$tick factory=$factoryId player=$playerId upgrade=$upgradeName cost=$cost"
+    }
+
+    /** A research item completed (slice 20): the upgrade is now in force for its scope. */
+    data class ResearchCompleted(
+        val tick: Int, val factoryId: Int, val playerId: Int, val upgradeName: String, val scope: String
+    ) : SimEvent {
+        override fun serialize() =
+            "RESEARCH_COMPLETED t=$tick factory=$factoryId player=$playerId upgrade=$upgradeName scope=$scope"
+    }
+
+    /**
+     * A construction site was cancelled by its owner (slice 17): the
+     * refund is the un-built fraction of the BuildCost,
+     * cost x (total - done) / total — see [Simulation.cancelConstruction].
+     */
+    data class ConstructionCancelled(
+        val tick: Int, val siteId: Int, val playerId: Int, val templateName: String, val refund: Int
+    ) : SimEvent {
+        override fun serialize() =
+            "CONSTRUCTION_CANCELLED t=$tick site=$siteId player=$playerId template=$templateName refund=$refund"
+    }
 }
 
 /** Supply-haul phases for a truck (slice 3): source -> load -> center -> unload, repeating. */
@@ -165,12 +317,46 @@ class SimPlayer(
     val homeYMilli: Long
 ) {
     var cash: Int = startingCash
-        internal set
 
     internal val queue = ArrayDeque<ProductionItem>()
     internal var producedCount = 0
 
-    class ProductionItem(val template: ObjectTemplate, var remainingTicks: Int)
+    /**
+     * Slice 20: this player's researched PLAYER-scope upgrade names
+     * (lowercase). Empty for every pre-slice-20 scenario — research
+     * only ever enters through [Simulation.enqueueResearch].
+     */
+    val researchedUpgrades = LinkedHashSet<String>()
+
+    /**
+     * One queued item: either a unit production ([template] set) or
+     * an upgrade research ([upgrade] + [researchScope] set) — never
+     * both (slice 20; the factory queue mechanism is shared).
+     */
+    class ProductionItem(
+        val template: ObjectTemplate?,
+        val upgrade: UpgradeStats?,
+        val researchScope: ResearchScope?,
+        var remainingTicks: Int
+    ) {
+        constructor(template: ObjectTemplate, remainingTicks: Int) :
+            this(template, null, null, remainingTicks)
+
+        constructor(upgrade: UpgradeStats, scope: ResearchScope, remainingTicks: Int) :
+            this(null, upgrade, scope, remainingTicks)
+
+        /** Display/serialization name: the product template or the upgrade. */
+        val displayName: String get() = template?.name ?: upgrade?.name ?: "?"
+        /**
+         * Slice 17: fractional production credit (ten-thousandths of a
+         * tick) accumulated while the owner is at low power — the
+         * low-power speed factor is applied through this accumulator so
+         * the countdown stays integer-exact. Always 0 when the power
+         * model is off or the owner is fully powered (the legacy
+         * one-tick-per-tick path never touches it).
+         */
+        internal var slowAccumTenThousandths: Int = 0
+    }
 }
 
 /** One simulated entity. Positions are milli-units; [zMilli] is ground height (cosmetic in this slice). */
@@ -206,6 +392,28 @@ class Entity internal constructor(
     internal var lastPlanTick: Int = Int.MIN_VALUE / 2
     internal var lastDynamicReplanTick: Int = Int.MIN_VALUE / 2
 
+    // Slice-20 movement-progress state (arrival rule + chase drop).
+    /** The final point the arrival tracker is measuring progress toward (Long.MIN_VALUE = untracked). */
+    internal var moveStallGoalX: Long = Long.MIN_VALUE
+    internal var moveStallGoalY: Long = Long.MIN_VALUE
+    /** Best-so-far distance to the tracked final point. */
+    internal var moveBestDistMilli: Long = Long.MAX_VALUE
+    /** The best distance at the start of the current arrival window. */
+    internal var moveWindowStartBestMilli: Long = Long.MAX_VALUE
+    /** Ticks elapsed in the current arrival window. */
+    internal var moveStallTicks: Int = 0
+    /** The enemy the chase tracker is measuring progress toward, or -1. */
+    internal var chaseTargetId: Int = -1
+    internal var chaseBestDistMilli: Long = Long.MAX_VALUE
+    internal var chaseStallTicks: Int = 0
+    /** An enemy dropped by the chase rule, ignored while [ignoredChaseOrder] is still the live order. */
+    internal var ignoredChaseId: Int = -1
+    internal var ignoredChaseOrder: Order? = null
+    /** Consecutive ticks the current chase's last plan attempt has been failed (set by followPath). */
+    internal var chaseFailTicks: Int = 0
+    /** Whether the most recent plan attempt inside followPath failed (read by the chase logic). */
+    internal var planAttemptFailed: Boolean = false
+
     /** Collision/separation radius: the template's GeometryMajorRadius, else the labeled sim default. */
     val radiusMilli: Long get() = template.geometryMajorRadiusMilli ?: DEFAULT_RADIUS_MILLI
 
@@ -227,6 +435,48 @@ class Entity internal constructor(
     /** Rally point override for units leaving this factory; null uses the kernel default. */
     internal var factoryRallyXMilli: Long? = null
     internal var factoryRallyYMilli: Long? = null
+
+    // Construction state (slice 17; only used by statics placed via
+    // [Simulation.placeConstruction]). constructionTotalTicks > 0 is
+    // the under-construction marker; health tracks the progress cap
+    // (see Simulation.constructionCapMilli).
+    var constructionTotalTicks: Int = 0
+        internal set
+    var constructionDoneTicks: Int = 0
+        internal set
+    /** The builder entity raising this site, or -1 (unassigned / GLA self-build after initiation). */
+    var constructionBuilderId: Int = -1
+        internal set
+    /** True once a builder has first reached the site (GLA sites self-complete from this moment). */
+    var constructionInitiated: Boolean = false
+        internal set
+
+    /** True while this static is a construction site rather than a finished structure. */
+    val underConstruction: Boolean get() = constructionTotalTicks > 0
+
+    /** Construction progress in permille (1000 = complete / not under construction). */
+    val constructionProgressPermille: Int
+        get() = if (constructionTotalTicks <= 0) 1000
+        else (constructionDoneTicks * 1000 / constructionTotalTicks).coerceIn(0, 999)
+
+    // Builder-assignment state (slice 17; only used by mobile entities
+    // whose template carries the DOZER kindOf — the retail builders).
+    /** The construction site this builder is assigned to, or -1. */
+    var buildSiteId: Int = -1
+        internal set
+    /** The structure this builder is repairing, or -1. */
+    var repairTargetId: Int = -1
+        internal set
+    /** Remainder accumulator for the integer repair rate (see Simulation.advanceRepair). */
+    internal var repairAccum: Long = 0
+
+    // Superweapon + research state (slice 20; only used by entities
+    // whose template carries a superweapon spec / research results).
+    /** Charge accumulated toward the spec's reload, in SIM ticks (rescaled at comparison). */
+    var swChargeTicks: Int = 0
+        internal set
+    /** This entity's researched OBJECT-scope upgrade names (lowercase). */
+    val objectUpgrades = LinkedHashSet<String>()
 
     // Supply-haul state (slice 3; only used by trucks spawned via
     // [Simulation.spawnSupplyTruck]).
@@ -274,6 +524,64 @@ internal fun distMilli(x1: Long, y1: Long, x2: Long, y2: Long): Long {
     return isqrt(dx * dx + dy * dy)
 }
 
+/**
+ * Slice 17: the low-power production model, parameterized by the three
+ * GameData.ini constants the template layer parses
+ * (`MinLowEnergyProductionSpeed` / `MaxLowEnergyProductionSpeed` /
+ * `LowEnergyPenaltyModifier`). A null [Simulation.powerModel] disables
+ * every power EFFECT (the accounting in [Simulation.powerState] is
+ * always available): legacy scenarios that predate the mechanic play
+ * bit-identically.
+ *
+ * Factor rule (the documented reading of the three constants): a side
+ * whose used > produced is low-power; its production speed factor is
+ * the linear interpolation between [minLowSpeedTenThousandths] (at
+ * zero production) and [maxLowSpeedTenThousandths] (as produced ->
+ * used), scaled by [penaltyTenThousandths]; at full coverage the
+ * factor is exactly 10000 (100%). The extract set's values are
+ * 5000 / 8000 / 10000 — see [RETAIL].
+ */
+data class PowerModel(
+    val minLowSpeedTenThousandths: Int,
+    val maxLowSpeedTenThousandths: Int,
+    val penaltyTenThousandths: Int
+) {
+    companion object {
+        /** The extract set's GameData.ini values, measured (slice-17 census). */
+        val RETAIL = PowerModel(5_000, 8_000, 10_000)
+    }
+}
+
+/**
+ * Slice 17: placement/construction rules parameterized by GameData.ini
+ * (`MinDistFromEdgeOfMapForBuild`, `AllowedHeightVariationForBuilding`,
+ * `BuildSpeed`). The defaults are the measured retail values.
+ */
+data class BuildRules(
+    /** Structures may not be placed closer than this to the playable area's edge (milli-units). */
+    val minDistFromEdgeMilli: Long = 30_000L,
+    /** Max ground-height spread across a footprint for the site to count as flat (milli-units). */
+    val allowedHeightVariationMilli: Long = 10_000L,
+    /** Global construction-speed divisor in milli-units (1000 = the retail 1.0). */
+    val buildSpeedMilli: Long = 1_000L,
+    /**
+     * Minimum footprint gap (milli-units) between a
+     * CANNOT_BUILD_NEAR_SUPPLIES template and any supply source —
+     * GameData.ini `SupplyBuildBorder` (20.0 measured).
+     */
+    val supplyBuildBorderMilli: Long = 20_000L
+) {
+    companion object {
+        val RETAIL = BuildRules()
+    }
+}
+
+/** One player's power balance (slice 17): completed structures only; under-construction sites count neither way. */
+data class PowerState(val produced: Int, val used: Int) {
+    /** used > produced: the side is short on power. A side using nothing is never low (GLA's all-zero census case). */
+    val lowPower: Boolean get() = used > produced
+}
+
 class Simulation(
     val world: SimWorld? = null,
     passability: PassabilityGrid? = null,
@@ -301,7 +609,30 @@ class Simulation(
      * integers — nothing in the kernel special-cases 30 or 60 — but
      * only 30 and 60 are acceptance-tested (see TickRateTests).
      */
-    val ticksPerSecond: Int = TICKS_PER_SECOND
+    val ticksPerSecond: Int = TICKS_PER_SECOND,
+    /**
+     * Slice 17: the low-power model. Null (the default) = power
+     * effects OFF: production never slows and POWERED defenses never
+     * shut down, so every pre-slice-17 scenario is bit-identical.
+     * Scenarios that play the construction game pass a model built
+     * from the loaded GameData constants.
+     */
+    val powerModel: PowerModel? = null,
+    /** Slice 17: placement/construction rules (GameData-derived; retail defaults). */
+    val buildRules: BuildRules = BuildRules.RETAIL,
+    /**
+     * Slice 20: the upgrade/research graph (pass
+     * [TemplateDb.research]). EMPTY (the default) disables research
+     * entirely: no options, no swaps, [productsOf] is the legacy
+     * catalog lookup — every pre-slice-20 scenario is bit-identical.
+     */
+    val researchGraph: ResearchGraph = ResearchGraph.EMPTY,
+    /**
+     * Slice 20: template lookup by name (lowercase keys) for
+     * resolving the research graph's effective command-set contents
+     * (pass [TemplateDb.objects]). Empty = research resolution off.
+     */
+    val templateIndex: Map<String, ObjectTemplate> = emptyMap()
 ) {
     init {
         require(ticksPerSecond > 0) { "ticksPerSecond must be positive, got $ticksPerSecond" }
@@ -375,8 +706,70 @@ class Simulation(
 
     private val _eliminatedPlayers = HashSet<Int>()
 
+    /**
+     * Slice 17: this step's power snapshot (player id -> state),
+     * refreshed at the top of [step] when a [powerModel] is present;
+     * empty otherwise. Production slowdown and the POWERED-defense
+     * shutdown read it, so a plant completed or destroyed mid-step
+     * takes effect on the NEXT step — the same one-step phase lag the
+     * rest of the kernel's phases have.
+     */
+    private var stepPower: Map<Int, PowerState> = emptyMap()
+
     /** True once [playerId] has been announced eliminated (see [markEliminated]). */
     fun isEliminated(playerId: Int): Boolean = playerId in _eliminatedPlayers
+
+    /** True when a power model is present: power EFFECTS (slowdown, defense shutdown) are live. */
+    val powerEnabled: Boolean get() = powerModel != null
+
+    /**
+     * Slice 17: [playerId]'s current power balance, computed on demand
+     * over alive, COMPLETED structures (a construction site neither
+     * produces nor consumes; a GLA side's structures all carry
+     * EnergyProduction 0 in the data, so GLA reads 0/0 and is never
+     * low). Available whether or not a [powerModel] is present — only
+     * the effects are gated.
+     */
+    fun powerState(playerId: Int): PowerState {
+        var produced = 0
+        var used = 0
+        for (e in _entities) {
+            if (!e.alive || !e.isStatic || e.ownerId != playerId || e.underConstruction) continue
+            val ep = e.template.energyProduction
+            if (ep > 0) {
+                produced += ep
+                // Slice 20 (category-أ effect): the PowerPlantUpgrade
+                // link — a plant whose own OBJECT-scope
+                // energyUpgradeName upgrade is researched ON THIS
+                // ENTITY contributes its EnergyBonus on top.
+                val upg = e.template.energyUpgradeName
+                if (upg != null && upg.lowercase() in e.objectUpgrades) {
+                    produced += e.template.energyBonus
+                }
+            } else {
+                used -= ep
+            }
+        }
+        return PowerState(produced, used)
+    }
+
+    /**
+     * Slice 17: [playerId]'s production speed factor in
+     * ten-thousandths under the current power balance: exactly 10000
+     * when no power model is present or the side is not low; the
+     * [PowerModel] interpolation otherwise.
+     */
+    fun productionSpeedFactorTenThousandths(playerId: Int): Int {
+        val m = powerModel ?: return 10_000
+        return speedFactor(m, powerState(playerId))
+    }
+
+    private fun speedFactor(m: PowerModel, st: PowerState): Int {
+        if (!st.lowPower || st.used <= 0) return 10_000
+        val interp = m.minLowSpeedTenThousandths +
+            (m.maxLowSpeedTenThousandths - m.minLowSpeedTenThousandths) * st.produced / st.used
+        return (interp * m.penaltyTenThousandths / 10_000).coerceIn(0, 10_000)
+    }
 
     /**
      * Announce a player's elimination (slice-4 match rule: no alive
@@ -444,6 +837,12 @@ class Simulation(
         require(truck.template.supplySpec != null) {
             "template ${truck.template.name} carries no harvester-AI spec"
         }
+        // Slice 17: a builder on a construction/repair assignment is
+        // not free to haul (the GLA worker is both builder and hauler;
+        // without this guard the AI/session auto-join would steal it
+        // off its site). Never triggers for pre-slice-17 entities,
+        // whose assignment ids are always -1.
+        if (truck.buildSiteId >= 0 || truck.repairTargetId >= 0) return
         truck.supplyPhase = SupplyPhase.TO_SOURCE
         truck.supplyCenterId = center.id
         truck.supplySourceId = -1
@@ -472,12 +871,218 @@ class Simulation(
     fun combatUnitsOf(ownerId: Int): List<Entity> =
         _entities.filter {
             it.alive && it.combatant && !it.isStatic && it.ownerId == ownerId &&
-                it.template.weapon != null && it.template.supplySpec == null
+                it.template.weapon != null && it.template.supplySpec == null &&
+                !it.template.immortal
         }
 
-    /** The product templates [factory] may build per the sim's factory catalog (empty when not a producer). */
-    fun productsOf(factory: Entity): List<ObjectTemplate> =
-        factoryProducts[factory.template.name.lowercase()] ?: emptyList()
+    /**
+     * The product templates [factory] may build. Legacy path (no
+     * research graph, or neither the owner nor this entity has
+     * researched anything): the sim's factory catalog verbatim —
+     * bit-identical for every pre-slice-20 scenario. Research path:
+     * the factory's EFFECTIVE command set (base set with
+     * [ResearchGraph] swaps applied for the researched state
+     * visible to this entity) resolved through [templateIndex].
+     */
+    fun productsOf(factory: Entity): List<ObjectTemplate> {
+        if (researchGraph.upgrades.isEmpty() || templateIndex.isEmpty()) {
+            return factoryProducts[factory.template.name.lowercase()] ?: emptyList()
+        }
+        val owner = _players[factory.ownerId]
+        val ownerResearched = owner?.researchedUpgrades ?: emptySet()
+        if (ownerResearched.isEmpty() && factory.objectUpgrades.isEmpty()) {
+            return factoryProducts[factory.template.name.lowercase()] ?: emptyList()
+        }
+        val setName = researchGraph.effectiveSetName(
+            factory.template.name, factory.objectUpgrades, ownerResearched
+        ) ?: return factoryProducts[factory.template.name.lowercase()] ?: emptyList()
+        return researchGraph.productsOf(setName).mapNotNull { templateIndex[it.lowercase()] }
+    }
+
+    // ------------------------------------------------------------ slice 20: research
+
+    /** The research options [factory]'s effective command set offers (empty when research is off). */
+    fun researchOptions(factory: Entity): List<ResearchOption> {
+        if (researchGraph.upgrades.isEmpty()) return emptyList()
+        val owner = _players[factory.ownerId]
+        val setName = researchGraph.effectiveSetName(
+            factory.template.name, factory.objectUpgrades,
+            owner?.researchedUpgrades ?: emptySet()
+        )
+        return researchGraph.researchOptionsOf(setName)
+    }
+
+    /** True when [upgradeName] is already researched for [scope] at [factory] (or queued there / by the owner). */
+    private fun researchTaken(player: SimPlayer, factory: Entity, option: ResearchOption): Boolean {
+        val key = option.upgradeName.lowercase()
+        return when (option.scope) {
+            ResearchScope.PLAYER ->
+                key in player.researchedUpgrades ||
+                    _entities.any { e ->
+                        e.alive && e.ownerId == player.id &&
+                            e.factoryQueue.any { it.upgrade?.name?.lowercase() == key }
+                    }
+            ResearchScope.OBJECT ->
+                key in factory.objectUpgrades ||
+                    factory.factoryQueue.any { it.upgrade?.name?.lowercase() == key }
+        }
+    }
+
+    /**
+     * Enqueue research of [upgradeName] at [factory] for [player]
+     * (slice 20). Validity mirrors [enqueueFactoryProduction]: the
+     * factory must be alive, static, owned, completed; the upgrade
+     * must be among the factory's effective research options and not
+     * already researched or queued for its scope. The full BuildCost
+     * is deducted on accept; unaffordable logs
+     * [SimEvent.ProduceRejected] and returns false.
+     */
+    fun enqueueResearch(player: SimPlayer, factory: Entity, upgradeName: String): Boolean {
+        if (!factory.alive || !factory.isStatic || factory.ownerId != player.id ||
+            factory.underConstruction
+        ) {
+            return false
+        }
+        val option = researchOptions(factory)
+            .firstOrNull { it.upgradeName.equals(upgradeName, ignoreCase = true) } ?: return false
+        val stats = researchGraph.upgrade(option.upgradeName) ?: return false
+        if (researchTaken(player, factory, option)) return false
+        if (player.cash < stats.buildCost) {
+            _events += SimEvent.ProduceRejected(tick, player.id, stats.name, stats.buildCost, player.cash)
+            return false
+        }
+        player.cash -= stats.buildCost
+        factory.factoryQueue.addLast(
+            SimPlayer.ProductionItem(stats, option.scope, durationTicks(stats.buildTimeTicks))
+        )
+        _events += SimEvent.ResearchStarted(tick, factory.id, player.id, stats.name, stats.buildCost)
+        return true
+    }
+
+    // ------------------------------------------------------------ slice 20: superweapons
+
+    /** True when [structure] is a completed superweapon structure whose charge is full. */
+    fun superweaponReady(structure: Entity): Boolean {
+        val spec = structure.template.superweapon ?: return false
+        return structure.alive && !structure.underConstruction &&
+            structure.swChargeTicks >= durationTicks(spec.reloadTicks)
+    }
+
+    /** Charge fraction of [structure]'s superweapon in permille (1000 = ready; 0 for non-superweapons). */
+    fun superweaponChargePermille(structure: Entity): Int {
+        val spec = structure.template.superweapon ?: return 0
+        val full = durationTicks(spec.reloadTicks)
+        if (full <= 0) return 1000
+        return (structure.swChargeTicks * 1000 / full).coerceIn(0, 1000)
+    }
+
+    /**
+     * Launch [structure]'s superweapon at (xMilli, yMilli) for
+     * [player] (slice 20): validates ownership/aliveness/completion/
+     * readiness, resets the charge, logs [SimEvent.SuperweaponLaunched]
+     * and schedules the payload's impacts (see [SuperweaponSpec] for
+     * the per-kind scheduling — all times rescaled to this sim's
+     * rate). Impacts apply through the kernel's normal area-damage
+     * path when they land. Returns false without side effects when
+     * any check fails.
+     */
+    fun fireSuperweapon(player: SimPlayer, structure: Entity, xMilli: Long, yMilli: Long): Boolean {
+        val spec = structure.template.superweapon ?: return false
+        if (!structure.alive || structure.ownerId != player.id || structure.underConstruction) {
+            return false
+        }
+        if (!superweaponReady(structure)) return false
+        structure.swChargeTicks = 0
+        _events += SimEvent.SuperweaponLaunched(tick, structure.id, player.id, spec.powerName, xMilli, yMilli)
+        val weapon = WeaponStats(
+            name = spec.powerName,
+            damageMilli = spec.damagePerPulseMilli,
+            damageRadiusMilli = spec.payloadRadiusMilli,
+            attackRangeMilli = 0,
+            minRangeMilli = 0,
+            damageType = spec.damageType,
+            delayTicks = 1,
+            weaponSpeedMilliPerSec = 0,
+            clipSize = 0,
+            clipReloadTicks = 0
+        )
+        when (spec.kind) {
+            SuperweaponKind.PARTICLE_BEAM -> {
+                for (k in 0 until spec.pulses) {
+                    val offset = if (spec.pulses > 0) {
+                        k * spec.firingDurationTicks / spec.pulses
+                    } else {
+                        0
+                    }
+                    pendingImpacts += PendingImpact(
+                        tick + durationTicks(offset), player.id, xMilli, yMilli, weapon, null
+                    )
+                }
+            }
+            SuperweaponKind.SCUD_STORM -> {
+                for (k in 0 until spec.projectiles) {
+                    val off = spec.scatterOffsetsMilli.getOrNull(k) ?: (0L to 0L)
+                    pendingImpacts += PendingImpact(
+                        tick + durationTicks(spec.firstDelayTicks + k * spec.delayBetweenTicks),
+                        player.id, xMilli + off.first, yMilli + off.second, weapon, null
+                    )
+                }
+            }
+            SuperweaponKind.NUKE -> {
+                pendingImpacts += PendingImpact(
+                    tick + durationTicks(spec.firstDelayTicks), player.id, xMilli, yMilli, weapon, spec
+                )
+            }
+        }
+        return true
+    }
+
+    /** One scheduled superweapon impact; [falloff] is set only for the nuke's ring falloff. */
+    private class PendingImpact(
+        val atTick: Int,
+        val ownerId: Int,
+        val xMilli: Long,
+        val yMilli: Long,
+        val weapon: WeaponStats,
+        val falloff: SuperweaponSpec?
+    )
+
+    private val pendingImpacts = ArrayList<PendingImpact>()
+
+    /**
+     * Apply one landed superweapon impact: every alive targetable
+     * entity inside the payload radius takes damage through
+     * [dealDamage] (armor applies per victim; friendlies included —
+     * the kernel's standing splash rule). Falloff: the kernel's
+     * linear centre→0 rule, except the nuke, whose data carries its
+     * own ring falloff (full inside the inner radius, linear down
+     * to the declared minimum at the outer edge).
+     */
+    private fun applySuperweaponImpact(impact: PendingImpact) {
+        val radius = impact.weapon.damageRadiusMilli
+        if (radius <= 0) return
+        val fall = impact.falloff
+        for (v in _entities) {
+            if (!v.targetable) continue
+            val d = distMilli(impact.xMilli, impact.yMilli, v.xMilli, v.yMilli)
+            if (d >= radius) continue
+            val raw = if (fall == null) {
+                impact.weapon.damageMilli * (radius - d) / radius
+            } else if (d <= fall.falloffInnerRadiusMilli) {
+                fall.damagePerPulseMilli
+            } else {
+                val span = radius - fall.falloffInnerRadiusMilli
+                if (span <= 0) {
+                    fall.falloffMinDamageMilli
+                } else {
+                    fall.damagePerPulseMilli -
+                        (fall.damagePerPulseMilli - fall.falloffMinDamageMilli) *
+                        (d - fall.falloffInnerRadiusMilli) / span
+                }
+            }
+            if (raw > 0) dealDamage(v, impact.weapon, raw)
+        }
+    }
 
     /**
      * Order production of [template] at the factory structure [factory]
@@ -533,6 +1138,349 @@ class Simulation(
     fun setFactoryRallyPoint(factory: Entity, xMilli: Long, yMilli: Long) {
         factory.factoryRallyXMilli = xMilli
         factory.factoryRallyYMilli = yMilli
+    }
+
+    // ---------------------------------------------------------------
+    // Slice 17: construction + builder orders + repair.
+    //
+    // Placement validity and construction follow the retail data:
+    // the footprint is the circle of the template's
+    // GeometryMajorRadius (the exact rule the passability grid paints
+    // for map structures and [unblockStructureFootprint] clears on
+    // death); the site must sit on passable cells, clear of every
+    // other alive entity's body circle, at least
+    // [BuildRules.minDistFromEdgeMilli] inside the playable area, and
+    // on ground whose height spread across the footprint stays within
+    // [BuildRules.allowedHeightVariationMilli]. A template declaring
+    // CANNOT_BUILD_NEAR_SUPPLIES additionally keeps
+    // [BuildRules.supplyBuildBorderMilli] of footprint gap from every
+    // supply source.
+    //
+    // Who builds: the US/China dozers stay at the site for the whole
+    // build (construction advances only while the assigned builder is
+    // in reach). GLA structures (template Side = GLA) self-construct:
+    // the worker must still travel to the site and initiate it, then
+    // it is free and the site completes on its own — the retail GLA
+    // rule (its builder is an infantry worker, not a vehicle dozer;
+    // the data side of the same fact is that every GLA structure's
+    // EnergyProduction is 0 and GLA has no power plants at all).
+    // ---------------------------------------------------------------
+
+    /** True when [e] is a live builder unit: mobile, with the DOZER kindOf (all three retail builders carry it). */
+    fun isBuilder(e: Entity): Boolean =
+        e.alive && !e.isStatic && "DOZER" in e.template.kindOf
+
+    /**
+     * Why [template] cannot be placed at (xMilli, yMilli) for
+     * [ownerId], or null when the placement is legal. Pure query —
+     * the same check the Android placement ghost and the AI's
+     * candidate scan consult, so every layer agrees.
+     */
+    fun validatePlacement(template: ObjectTemplate, xMilli: Long, yMilli: Long, ownerId: Int): String? {
+        if (!template.isStructure) return "not a structure"
+        if (template.maxHealthMilli == null) return "structure has no health"
+        val w = world
+        if (w != null) {
+            val edge = buildRules.minDistFromEdgeMilli
+            if (xMilli < edge || yMilli < edge ||
+                xMilli > w.playableWidthMilli - edge || yMilli > w.playableHeightMilli - edge
+            ) return "too close to the map edge"
+        }
+        val radius = template.geometryMajorRadiusMilli ?: Entity.DEFAULT_RADIUS_MILLI
+        // Entity overlap is reported before terrain: aiming at an
+        // existing structure (whose footprint cells are blocked)
+        // should say "overlaps", not "terrain".
+        for (o in _entities) {
+            if (!o.alive) continue
+            val orad = o.radiusMilli
+            if (distMilli(xMilli, yMilli, o.xMilli, o.yMilli) < radius + orad) {
+                return if (o.isStatic) "overlaps another structure" else "blocked by a unit"
+            }
+        }
+        // Supply border (slice 17): a template declaring
+        // CANNOT_BUILD_NEAR_SUPPLIES — every FS_SUPPLY_CENTER in the
+        // corpus carries it, 15 of 15 — may not be placed with a
+        // footprint gap to a supply source smaller than GameData's
+        // SupplyBuildBorder.
+        if ("CANNOT_BUILD_NEAR_SUPPLIES" in template.kindOf) {
+            for (o in _entities) {
+                if (!o.alive) continue
+                if (o.template.name.lowercase() !in SUPPLY_SOURCE_NAMES) continue
+                val gap = distMilli(xMilli, yMilli, o.xMilli, o.yMilli) - radius - o.radiusMilli
+                if (gap < buildRules.supplyBuildBorderMilli) return "too close to supplies"
+            }
+        }
+        val grid = passability
+        if (grid != null) {
+            val (scx, scy) = grid.cellOf(xMilli, yMilli)
+            val cellRadius = (radius / PassabilityGrid.CELL_MILLI).toInt() + 1
+            val r2 = radius * radius
+            var minH = Long.MAX_VALUE
+            var maxH = Long.MIN_VALUE
+            for (ty in scy - cellRadius..scy + cellRadius) {
+                for (tx in scx - cellRadius..scx + cellRadius) {
+                    val (cx, cy) = grid.centerOf(tx, ty)
+                    val dx = cx - xMilli
+                    val dy = cy - yMilli
+                    if (dx * dx + dy * dy > r2) continue
+                    if (!grid.inBounds(tx, ty)) return "outside the playable area"
+                    if (!grid.isPassable(tx, ty)) return "terrain is not buildable there"
+                    if (w != null) {
+                        val h = w.groundHeightMilliAt(cx, cy)
+                        if (h < minH) minH = h
+                        if (h > maxH) maxH = h
+                    }
+                }
+            }
+            if (w != null && maxH - minH > buildRules.allowedHeightVariationMilli) {
+                return "ground is not flat enough"
+            }
+        }
+        return null
+    }
+
+    /**
+     * Order [builder] (owned by [player]) to raise [template] at
+     * (xMilli, yMilli): validates the placement, deducts the full
+     * BuildCost, spawns the site at foundation health, blocks its
+     * footprint cells, and sends the builder to it. Returns the site,
+     * or null when any check fails (no cash is taken on failure).
+     */
+    fun placeConstruction(
+        player: SimPlayer, builder: Entity, template: ObjectTemplate, xMilli: Long, yMilli: Long
+    ): Entity? {
+        if (!isBuilder(builder) || builder.ownerId != player.id) return null
+        if (validatePlacement(template, xMilli, yMilli, player.id) != null) return null
+        if (player.cash < template.buildCost) return null
+        player.cash -= template.buildCost
+        val site = spawnStatic(template, xMilli, yMilli, player.id)
+        val totalBase = durationTicks(template.buildTimeTicks)
+        val speed = buildRules.buildSpeedMilli.coerceAtLeast(1L)
+        site.constructionTotalTicks =
+            ((totalBase.toLong() * 1000 + speed - 1) / speed).toInt().coerceAtLeast(1)
+        site.constructionDoneTicks = 0
+        site.constructionInitiated = false
+        site.healthMilli = constructionCapMilli(site, 0)
+        blockStructureFootprint(site)
+        assignBuilder(builder, site)
+        _events += SimEvent.ConstructionPlaced(tick, site.id, player.id, template.name, template.buildCost)
+        return site
+    }
+
+    /**
+     * Assign [builder] to the under-construction [site] (fresh
+     * placement calls this; it is also the resume path for a site
+     * whose builder died or was pulled away). The builder paths to
+     * the site's edge; any previous assignment of either side is
+     * released first. A hauling builder leaves the supply loop.
+     */
+    fun assignBuilder(builder: Entity, site: Entity): Boolean {
+        if (!isBuilder(builder)) return false
+        if (!site.alive || !site.isStatic || !site.underConstruction) return false
+        if (site.ownerId < 0 || builder.ownerId != site.ownerId) return false
+        detachBuilder(builder)
+        val prev = entity(site.constructionBuilderId)
+        if (prev != null && prev.buildSiteId == site.id) prev.buildSiteId = -1
+        if (builder.supplyPhase != null) cancelSupplyHaul(builder)
+        builder.buildSiteId = site.id
+        builder.repairTargetId = -1
+        site.constructionBuilderId = builder.id
+        val (ax, ay) = buildApproachPoint(builder, site)
+        builder.order = Order.MoveTo(ax, ay)
+        return true
+    }
+
+    /**
+     * Release [builder] from its construction and repair assignments
+     * (the sites keep their progress; a US/China site pauses until a
+     * builder is assigned again, an initiated GLA site continues on
+     * its own). Called by the order layers before re-tasking a
+     * builder, and when its site is cancelled or destroyed.
+     */
+    fun detachBuilder(builder: Entity) {
+        val siteId = builder.buildSiteId
+        if (siteId >= 0) {
+            entity(siteId)?.let { if (it.constructionBuilderId == builder.id) it.constructionBuilderId = -1 }
+            builder.buildSiteId = -1
+        }
+        builder.repairTargetId = -1
+        builder.repairAccum = 0
+    }
+
+    /**
+     * Cancel the under-construction [site] for [player]: the site is
+     * removed (its footprint unblocks, its builder is released) and
+     * the player is refunded the UN-BUILT fraction of the BuildCost —
+     * cost x (total - done) / total, integer-truncated (a site
+     * cancelled before its builder arrives refunds in full; one
+     * cancelled at the last tick refunds nothing). Returns false when
+     * the site is not the player's live construction site.
+     */
+    fun cancelConstruction(player: SimPlayer, site: Entity): Boolean {
+        if (!site.alive || !site.underConstruction || site.ownerId != player.id) return false
+        val refund = site.template.buildCost *
+            (site.constructionTotalTicks - site.constructionDoneTicks) / site.constructionTotalTicks
+        player.cash += refund
+        val b = entity(site.constructionBuilderId)
+        if (b != null && b.buildSiteId == site.id) b.buildSiteId = -1
+        site.constructionBuilderId = -1
+        site.constructionTotalTicks = 0
+        site.constructionDoneTicks = 0
+        site.alive = false
+        unblockStructureFootprint(site)
+        _events += SimEvent.ConstructionCancelled(tick, site.id, player.id, site.template.name, refund)
+        return true
+    }
+
+    /**
+     * Order [builder] to repair the damaged friendly structure
+     * [target]: the builder paths to its edge and restores health at
+     * the builder template's `RepairHealthPercentPerSecond` of the
+     * target's max health per second (2% for all three retail
+     * builders), free of charge — the retail dozer rule. Returns
+     * false for invalid pairings (not a builder, foreign/dead/full/
+     * under-construction target).
+     */
+    fun orderRepair(builder: Entity, target: Entity): Boolean {
+        if (!isBuilder(builder)) return false
+        if (!target.alive || !target.isStatic || target.underConstruction) return false
+        if (target.ownerId < 0 || builder.ownerId != target.ownerId) return false
+        val maxHp = target.template.maxHealthMilli ?: return false
+        if (target.healthMilli >= maxHp) return false
+        if (builder.template.repairPercentPerSecondTenThousandths <= 0) return false
+        detachBuilder(builder)
+        if (builder.supplyPhase != null) cancelSupplyHaul(builder)
+        builder.repairTargetId = target.id
+        builder.repairAccum = 0
+        val (ax, ay) = buildApproachPoint(builder, target)
+        builder.order = Order.MoveTo(ax, ay)
+        return true
+    }
+
+    /** Health cap of a construction site after [doneTicks] of progress: an exact integer ramp 1/(total+1) .. total/(total+1) of max health, with completion setting full health. */
+    private fun constructionCapMilli(site: Entity, doneTicks: Int): Long {
+        val maxHp = site.template.maxHealthMilli ?: 0L
+        val total = site.constructionTotalTicks
+        if (total <= 0) return maxHp
+        return (maxHp * (doneTicks + 1) / (total + 1)).coerceAtLeast(1L)
+    }
+
+    /** Where a builder stands to work on [site]: on the line from the site's centre toward the builder, just outside both body circles. */
+    private fun buildApproachPoint(builder: Entity, site: Entity): Pair<Long, Long> {
+        val reach = site.radiusMilli + builder.radiusMilli + BUILD_APPROACH_STANDOFF_MILLI
+        val dx = builder.xMilli - site.xMilli
+        val dy = builder.yMilli - site.yMilli
+        val dist = isqrt(dx * dx + dy * dy)
+        if (dist <= 0) return (site.xMilli + reach) to site.yMilli
+        return (site.xMilli + dx * reach / dist) to (site.yMilli + dy * reach / dist)
+    }
+
+    /** True when [builder] is close enough to [site] to work on it (centre distance within both radii + the reach margin). */
+    private fun inBuildRange(builder: Entity, site: Entity): Boolean =
+        distMilli(builder.xMilli, builder.yMilli, site.xMilli, site.yMilli) <=
+            site.radiusMilli + builder.radiusMilli + BUILD_REACH_MILLI
+
+    /** Block a placed structure's footprint cells (the inverse of [unblockStructureFootprint], same circle rule). */
+    private fun blockStructureFootprint(e: Entity) {
+        val grid = passability ?: return
+        val radius = e.template.geometryMajorRadiusMilli ?: Entity.DEFAULT_RADIUS_MILLI
+        val (scx, scy) = grid.cellOf(e.xMilli, e.yMilli)
+        val cellRadius = (radius / PassabilityGrid.CELL_MILLI).toInt() + 1
+        val r2 = radius * radius
+        for (ty in maxOf(0, scy - cellRadius)..minOf(grid.height - 1, scy + cellRadius)) {
+            for (tx in maxOf(0, scx - cellRadius)..minOf(grid.width - 1, scx + cellRadius)) {
+                val (cx, cy) = grid.centerOf(tx, ty)
+                val dx = cx - e.xMilli
+                val dy = cy - e.yMilli
+                if (dx * dx + dy * dy <= r2) {
+                    val i = ty * grid.width + tx
+                    grid.reasons[i] = grid.reasons[i] or PassabilityGrid.REASON_STRUCTURE
+                }
+            }
+        }
+    }
+
+    /**
+     * Advance every construction site and repair assignment by one
+     * tick (step phase 1.5, before entity movement so a builder that
+     * arrives this tick starts work next tick — the kernel's usual
+     * one-phase lag).
+     */
+    private fun advanceConstructionAndRepairs() {
+        for (e in _entities) {
+            if (e.alive && e.underConstruction) advanceConstructionOf(e)
+        }
+        for (e in _entities) {
+            if (e.alive && e.repairTargetId >= 0) advanceRepairOf(e)
+        }
+    }
+
+    private fun advanceConstructionOf(site: Entity) {
+        val selfBuild = site.template.side?.equals("GLA", ignoreCase = true) == true
+        var active = selfBuild && site.constructionInitiated
+        if (!active) {
+            val b = entity(site.constructionBuilderId)
+            if (b == null || !b.alive || b.buildSiteId != site.id) {
+                // Builder died or was re-tasked: the site waits (a
+                // fresh assignBuilder resumes it). An initiated GLA
+                // site never waits — handled by the selfBuild arm.
+                if (site.constructionBuilderId >= 0) site.constructionBuilderId = -1
+            } else if (inBuildRange(b, site)) {
+                active = true
+                if (!site.constructionInitiated) {
+                    site.constructionInitiated = true
+                    if (selfBuild) {
+                        // GLA: the worker touches the foundation and
+                        // walks away free; the site self-completes.
+                        b.buildSiteId = -1
+                        site.constructionBuilderId = -1
+                        if (b.order is Order.MoveTo) b.order = Order.Idle
+                    }
+                }
+            }
+        }
+        if (!active) return
+        val prevCap = constructionCapMilli(site, site.constructionDoneTicks)
+        site.constructionDoneTicks++
+        val cap = constructionCapMilli(site, site.constructionDoneTicks)
+        if (site.healthMilli < cap) {
+            site.healthMilli = minOf(cap, site.healthMilli + (cap - prevCap))
+        }
+        if (site.constructionDoneTicks >= site.constructionTotalTicks) {
+            val b = entity(site.constructionBuilderId)
+            if (b != null && b.buildSiteId == site.id) b.buildSiteId = -1
+            site.constructionBuilderId = -1
+            site.constructionTotalTicks = 0
+            site.constructionDoneTicks = 0
+            site.healthMilli = site.template.maxHealthMilli ?: site.healthMilli
+            _events += SimEvent.ConstructionCompleted(tick, site.id, site.ownerId, site.template.name)
+        }
+    }
+
+    private fun advanceRepairOf(builder: Entity) {
+        val target = entity(builder.repairTargetId)
+        if (target == null || !target.alive || target.underConstruction) {
+            builder.repairTargetId = -1
+            builder.repairAccum = 0
+            return
+        }
+        val maxHp = target.template.maxHealthMilli ?: 0L
+        if (target.healthMilli >= maxHp) {
+            builder.repairTargetId = -1
+            builder.repairAccum = 0
+            if (builder.order is Order.MoveTo) builder.order = Order.Idle
+            return
+        }
+        if (!inBuildRange(builder, target)) return
+        // 2%-of-max-per-second style rate from the builder template,
+        // integrated with a remainder accumulator (integer-exact at
+        // any tick rate): per tick the target gains
+        // maxHp x pct / (10000 x ticksPerSecond).
+        builder.repairAccum += maxHp * builder.template.repairPercentPerSecondTenThousandths
+        val denom = 10_000L * ticksPerSecond
+        val heal = builder.repairAccum / denom
+        builder.repairAccum -= heal * denom
+        if (heal > 0) target.healthMilli = minOf(maxHp, target.healthMilli + heal)
     }
 
     /**
@@ -605,20 +1553,54 @@ class Simulation(
         return true
     }
 
+    /**
+     * Advance one production queue head by one tick under the owner's
+     * current power factor; returns true when the item completes this
+     * tick. With no power model — or a fully powered owner — this is
+     * the exact legacy one-per-tick decrement; at low power the
+     * fractional factor accumulates inside the item instead, keeping
+     * the countdown integer-exact.
+     */
+    private fun advanceProductionItem(item: SimPlayer.ProductionItem, ownerId: Int): Boolean {
+        val m = powerModel ?: run {
+            item.remainingTicks--
+            return item.remainingTicks <= 0
+        }
+        val factor = stepPower[ownerId]?.let { speedFactor(m, it) } ?: 10_000
+        if (factor >= 10_000) {
+            item.remainingTicks--
+        } else {
+            item.slowAccumTenThousandths += factor
+            val whole = item.slowAccumTenThousandths / 10_000
+            item.slowAccumTenThousandths -= whole * 10_000
+            item.remainingTicks -= whole
+        }
+        return item.remainingTicks <= 0
+    }
+
     fun step() {
         tick++
+
+        // ---- 0. power snapshot (slice 17; only with a power model) ----
+        stepPower = if (powerModel != null) {
+            val m = LinkedHashMap<Int, PowerState>()
+            for (p in _players.values) m[p.id] = powerState(p.id)
+            m
+        } else {
+            emptyMap()
+        }
 
         // ---- 1. production ----
         for (p in _players.values) {
             val head = p.queue.firstOrNull() ?: continue
-            head.remainingTicks--
-            if (head.remainingTicks <= 0) {
+            if (advanceProductionItem(head, p.id)) {
                 p.queue.removeFirst()
                 // Deterministic rally offsets around the home anchor.
                 val idx = p.producedCount++
                 val dx = ((idx % 3) - 1) * 30_000L
                 val dy = (idx / 3) * 30_000L
-                spawn(head.template, p.id, p.homeXMilli + dx, p.homeYMilli + dy, produced = true)
+                val template = head.template ?: continue
+                spawn(template, p.id, p.homeXMilli + dx, p.homeYMilli + dy, produced = true)
             }
         }
         // Factory queues (slice 4): each producing structure advances
@@ -627,14 +1609,53 @@ class Simulation(
         for (f in _entities.filter { it.factoryQueue.isNotEmpty() }) {
             if (!f.alive) continue
             val head = f.factoryQueue.first()
-            head.remainingTicks--
-            if (head.remainingTicks <= 0) {
+            if (advanceProductionItem(head, f.ownerId)) {
                 f.factoryQueue.removeFirst()
-                val (sx, sy) = factorySpawnPosition(f)
-                val unit = spawn(head.template, f.ownerId, sx, sy, produced = true)
-                f.factoryProducedCount++
-                val (rx, ry) = factoryRallyPoint(f)
-                unit.order = Order.MoveTo(rx, ry)
+                val upgrade = head.upgrade
+                if (upgrade != null) {
+                    // Slice 20: a research item applies its scope —
+                    // PLAYER upgrades land on the owner, OBJECT
+                    // upgrades on this factory entity itself.
+                    val scope = head.researchScope ?: ResearchScope.PLAYER
+                    when (scope) {
+                        ResearchScope.PLAYER ->
+                            _players[f.ownerId]?.researchedUpgrades?.add(upgrade.name.lowercase())
+                        ResearchScope.OBJECT ->
+                            f.objectUpgrades.add(upgrade.name.lowercase())
+                    }
+                    _events += SimEvent.ResearchCompleted(
+                        tick, f.id, f.ownerId, upgrade.name, scope.name
+                    )
+                } else {
+                    val template = head.template ?: continue
+                    val (sx, sy) = factorySpawnPosition(f)
+                    val unit = spawn(template, f.ownerId, sx, sy, produced = true)
+                    f.factoryProducedCount++
+                    val (rx, ry) = factoryRallyPoint(f)
+                    unit.order = Order.MoveTo(rx, ry)
+                }
+            }
+        }
+
+        // ---- 1.5 construction + repairs (slice 17) ----
+        advanceConstructionAndRepairs()
+
+        // ---- 1.6 superweapon charge (slice 20) ----
+        // A completed superweapon structure charges toward its
+        // spec's reload; the count pauses while its owner is
+        // low-power (only meaningful with a power model present —
+        // the structures draw -10 in the data, and a side that
+        // cannot power them cannot fire them in retail either).
+        // Inert unless a superweapon template exists in the match.
+        for (e in _entities) {
+            val spec = e.template.superweapon ?: continue
+            if (!e.alive || e.underConstruction) continue
+            val full = durationTicks(spec.reloadTicks)
+            if (e.swChargeTicks >= full) continue
+            if (powerModel != null && stepPower[e.ownerId]?.lowPower == true) continue
+            e.swChargeTicks++
+            if (e.swChargeTicks >= full) {
+                _events += SimEvent.SuperweaponCharged(tick, e.id, e.ownerId, spec.powerName)
             }
         }
 
@@ -652,7 +1673,8 @@ class Simulation(
             if (weapon != null) {
                 val cur = if (e.targetId >= 0) entity(e.targetId) else null
                 if (cur != null && cur.alive && cur.ownerId != e.ownerId &&
-                    distMilli(e.xMilli, e.yMilli, cur.xMilli, cur.yMilli) <= weapon.attackRangeMilli
+                    distMilli(e.xMilli, e.yMilli, cur.xMilli, cur.yMilli) <= weapon.attackRangeMilli &&
+                    canDamage(e, cur)
                 ) {
                     target = cur
                 } else {
@@ -661,6 +1683,12 @@ class Simulation(
                     val range2 = weapon.attackRangeMilli * weapon.attackRangeMilli
                     for (o in _entities) {
                         if (!o.targetable || o.ownerId == e.ownerId || o.id == e.id) continue
+                        // Slice 20: never auto-acquire a target the
+                        // weapon cannot hurt at all (armor multiplier
+                        // 0) — the measured Kell pin: SNIPER vs
+                        // StructureArmor's SNIPER 0% meant 61 shots
+                        // for exactly 0 damage, forever.
+                        if (!canDamage(e, o)) continue
                         val dx = o.xMilli - e.xMilli
                         val dy = o.yMilli - e.yMilli
                         val d2 = dx * dx + dy * dy
@@ -671,8 +1699,15 @@ class Simulation(
                 }
             }
 
-            // Fire.
-            if (target != null && weapon != null && e.cooldownTicks == 0) {
+            // Fire. Slice 17: with a power model, an underpowered
+            // side's POWERED statics (the retail base defenses carry
+            // the POWERED kindOf — the engine's DISABLED_UNDERPOWERED
+            // state) hold their fire while the side is low on power;
+            // targeting above still runs, so they resume the moment
+            // power returns.
+            val powerless = powerModel != null && e.isStatic && e.ownerId >= 0 &&
+                "POWERED" in e.template.kindOf && stepPower[e.ownerId]?.lowPower == true
+            if (target != null && weapon != null && e.cooldownTicks == 0 && !powerless) {
                 projectiles += Projectile(
                     nextProjectileId++, e.id, e.ownerId, target.id,
                     e.xMilli, e.yMilli, weapon
@@ -701,27 +1736,108 @@ class Simulation(
                     is Order.MoveTo -> {
                         // Move orders keep moving even with a target in range (fire on the move).
                         val arrived = if (passability != null) {
-                            followPath(e, ord.xMilli, ord.yMilli, destinationGoal = true)
+                            followPath(e, ord.xMilli, ord.yMilli, destinationGoal = true, arrivalRule = true)
                         } else {
-                            moveToward(e, ord.xMilli, ord.yMilli)
+                            // Slice 20 arrival rule (straight-line
+                            // path): a mover that cannot get closer to
+                            // its point for the stall window counts as
+                            // arrived (see ARRIVAL_STALL_BASE_TICKS).
+                            // Builder assignments keep strict arrival:
+                            // a site's work range is measured off the
+                            // exact approach point.
+                            moveToward(e, ord.xMilli, ord.yMilli) ||
+                                (e.buildSiteId < 0 && e.repairTargetId < 0 &&
+                                    movementStalled(e, ord.xMilli, ord.yMilli))
                         }
                         if (arrived) e.order = Order.Idle
                     }
                     is Order.AttackMoveTo -> {
                         if (target == null) {
-                            // Chase a seen enemy, else advance on the destination.
-                            val seen = weapon?.let { nearestEnemyWithin(e, e.template.visionRangeMilli) }
+                            // Slice 20: a dropped chase's ignore lasts
+                            // only while this exact order stands.
+                            if (e.ignoredChaseOrder != ord) {
+                                e.ignoredChaseId = -1
+                                e.ignoredChaseOrder = null
+                            }
+                            var seen = weapon?.let {
+                                nearestEnemyWithin(e, e.template.visionRangeMilli, e.ignoredChaseId)
+                            }
+                            if (seen != null) {
+                                // Chase-progress tracking (slice 20).
+                                val d = distMilli(e.xMilli, e.yMilli, seen.xMilli, seen.yMilli)
+                                if (e.chaseTargetId != seen.id) {
+                                    e.chaseTargetId = seen.id
+                                    e.chaseBestDistMilli = d
+                                    e.chaseStallTicks = 0
+                                    e.chaseFailTicks = 0
+                                } else if (d <= e.chaseBestDistMilli - PROGRESS_EPSILON_MILLI) {
+                                    e.chaseBestDistMilli = d
+                                    e.chaseStallTicks = 0
+                                } else {
+                                    e.chaseStallTicks++
+                                }
+                            }
                             if (passability != null) {
                                 if (seen != null) {
                                     followPath(e, seen.xMilli, seen.yMilli, destinationGoal = false)
-                                } else if (followPath(e, ord.xMilli, ord.yMilli, destinationGoal = true)) {
+                                } else if (followPath(
+                                        e, ord.xMilli, ord.yMilli,
+                                        destinationGoal = true, arrivalRule = true
+                                    )
+                                ) {
                                     e.order = Order.Idle
                                 }
                             } else {
                                 if (seen != null) {
                                     moveToward(e, seen.xMilli, seen.yMilli)
-                                } else if (moveToward(e, ord.xMilli, ord.yMilli)) {
+                                } else if (moveToward(e, ord.xMilli, ord.yMilli) ||
+                                    (e.buildSiteId < 0 && e.repairTargetId < 0 &&
+                                        movementStalled(e, ord.xMilli, ord.yMilli))
+                                ) {
                                     e.order = Order.Idle
+                                }
+                            }
+                            if (seen != null) {
+                                // Chase-drop verdict (after this tick's
+                                // move, so the plan-failure flag is
+                                // current). Two measured grounds:
+                                //  (1) the chase plan itself keeps
+                                //      failing — the enemy stands in a
+                                //      blocked pocket no path reaches
+                                //      (the slice-18 neutral pin);
+                                //  (2) no epsilon progress for the drop
+                                //      window — UNLESS the chase is a
+                                //      siege of the order's own
+                                //      destination (the enemy stands at
+                                //      the destination, within firing
+                                //      distance of it): a besieger
+                                //      queued in the crowd outside
+                                //      weapon range is not diverted,
+                                //      it is doing its job, and
+                                //      dropping it made the target
+                                //      permanently immune (slice-20
+                                //      BuildProbe trace: the last
+                                //      enemy structure took zero damage
+                                //      for 40,000 ticks while 72,765
+                                //      PathFailed events churned).
+                                if (passability != null && e.planAttemptFailed) {
+                                    e.chaseFailTicks++
+                                } else {
+                                    e.chaseFailTicks = 0
+                                }
+                                val siege = distMilli(seen.xMilli, seen.yMilli, ord.xMilli, ord.yMilli) <=
+                                    (weapon?.attackRangeMilli ?: 0L) + seen.radiusMilli + e.radiusMilli + 10_000L
+                                val planDead = e.chaseFailTicks >= durationTicks(CHASE_FAIL_BASE_TICKS)
+                                val stalledOut = !siege &&
+                                    e.chaseStallTicks >= durationTicks(CHASE_DROP_BASE_TICKS)
+                                if (planDead || stalledOut) {
+                                    e.ignoredChaseId = seen.id
+                                    e.ignoredChaseOrder = ord
+                                    e.chaseTargetId = -1
+                                    e.chaseBestDistMilli = Long.MAX_VALUE
+                                    e.chaseStallTicks = 0
+                                    e.chaseFailTicks = 0
+                                    seen = null
                                 }
                             }
                         }
@@ -736,6 +1852,15 @@ class Simulation(
         }
 
         // ---- 3. projectiles ----
+        // Slice 20: due superweapon impacts land first, in the
+        // order they were scheduled (insertion order).
+        if (pendingImpacts.isNotEmpty()) {
+            val due = pendingImpacts.filter { it.atTick <= tick }
+            if (due.isNotEmpty()) {
+                pendingImpacts.removeAll(due)
+                for (impact in due) applySuperweaponImpact(impact)
+            }
+        }
         for (p in projectiles) {
             if (p.done) continue
             val t = entity(p.targetId)
@@ -808,12 +1933,16 @@ class Simulation(
 
     fun run(ticks: Int) = repeat(ticks) { step() }
 
-    private fun nearestEnemyWithin(e: Entity, rangeMilli: Long): Entity? {
+    private fun nearestEnemyWithin(e: Entity, rangeMilli: Long, excludeId: Int = -1): Entity? {
         var best: Entity? = null
         var bestD2 = Long.MAX_VALUE
         val range2 = rangeMilli * rangeMilli
         for (o in _entities) {
-            if (!o.targetable || o.ownerId == e.ownerId || o.id == e.id) continue
+            if (!o.targetable || o.ownerId == e.ownerId || o.id == e.id || o.id == excludeId) continue
+            // Slice 20: the chase never picks a target the weapon
+            // cannot hurt (see canDamage) — chasing an immune neutral
+            // was the other half of the slice-18 pin.
+            if (!canDamage(e, o)) continue
             val dx = o.xMilli - e.xMilli
             val dy = o.yMilli - e.yMilli
             val d2 = dx * dx + dy * dy
@@ -935,6 +2064,9 @@ class Simulation(
      */
     private fun dealDamage(victim: Entity, weapon: WeaponStats, rawDamageMilli: Long) {
         if (!victim.alive) return
+        // Slice 20 (part 0): ImmortalBody fixtures take no damage at
+        // all (retail semantics; see ObjectTemplate.immortal).
+        if (victim.template.immortal) return
         val mult = victim.template.armor.multiplierFor(weapon.damageType)
         val applied = rawDamageMilli * mult / 10_000L
         victim.healthMilli -= applied
@@ -953,6 +2085,16 @@ class Simulation(
                 // queued items are lost, paid costs are not refunded
                 // (labeled slice-4 rule — the kernel models no refunds).
                 victim.factoryQueue.clear()
+                // Slice 17: a destroyed construction site releases its
+                // builder (the paid cost is sunk — no refund on death,
+                // unlike an owner's cancel).
+                if (victim.underConstruction) {
+                    val b = entity(victim.constructionBuilderId)
+                    if (b != null && b.buildSiteId == victim.id) b.buildSiteId = -1
+                    victim.constructionBuilderId = -1
+                    victim.constructionTotalTicks = 0
+                    victim.constructionDoneTicks = 0
+                }
             }
         }
     }
@@ -1065,7 +2207,7 @@ class Simulation(
      * a failed plan for a transient chase goal just stands this tick
      * (the enemy may move back into reachability).
      */
-    private fun followPath(e: Entity, gx: Long, gy: Long, destinationGoal: Boolean): Boolean {
+    private fun followPath(e: Entity, gx: Long, gy: Long, destinationGoal: Boolean, arrivalRule: Boolean = false): Boolean {
         val grid = passability ?: return false
         val goalCell = grid.cellOf(gx, gy)
         val orderChanged = e.plannedOrder != e.order
@@ -1073,6 +2215,7 @@ class Simulation(
         if (needsPlan && (orderChanged || tick - e.lastPlanTick >= replanMinTicks)) {
             e.lastPlanTick = tick
             if (!planPath(e, gx, gy, grid, goalCell)) {
+                e.planAttemptFailed = true
                 if (destinationGoal) {
                     _events += SimEvent.PathFailed(tick, e.id, gx, gy)
                     e.order = Order.Idle
@@ -1080,6 +2223,7 @@ class Simulation(
                 }
                 return false
             }
+            e.planAttemptFailed = false
         }
         // Dynamic obstacles: if another entity stands in a cell the
         // segment to the next waypoint passes through, try a detour that
@@ -1105,8 +2249,101 @@ class Simulation(
                 e.pathPoints = null
                 return true
             }
+            return false
+        }
+        // Slice 20 arrival rule: inside the arrival zone around the
+        // order's destination, a unit whose closing rate stays under
+        // a quarter of its free speed for the whole stall window
+        // counts as arrived. That is the crowd case, measured in the
+        // slice-20 reduction: bodies pack around the goal, separation
+        // shoves latecomers back almost exactly as fast as they
+        // advance (net closing ≈ 3% of free speed, ~34 milli/tick for
+        // a 1000 milli/tick unit), so the exact-point test never
+        // fires for them. The rule tracks the destination point
+        // itself — constant across replans — and never a waypoint.
+        // Outside the zone it never applies (a long detour may
+        // legitimately not close the straight-line distance for a
+        // while), and builder assignments are exempt (their work
+        // range is measured off the exact approach point; the
+        // builder AI already owns stall recovery for sites).
+        //
+        // Applied to MoveTo destination legs and to attack-move
+        // destination legs — the latter ONLY while the unit is
+        // unengaged (the attack-move branch runs its destination leg
+        // solely when nothing damageable is within vision and no
+        // target is in weapon range; an engaged besieger never runs
+        // this leg, so its order cannot complete underneath it).
+        // Both restrictions are measured verdicts: unrestricted
+        // attack-move arrival dissolved live sieges (besiegers went
+        // Idle at the corpse point and their controllers recalled
+        // them — SkirmishProbe match 1 timed out); but with NO
+        // attack-move arrival at all, orders aimed at STALE points
+        // (a dead intruder's last position, a razed structure's
+        // corpse point in empty ground) stranded whole armies
+        // permanently — 238 of 256 combat units in the BuildProbe
+        // endgame sat attack-moving to one empty mid-map point.
+        // Unengaged-only completion separates the two cases exactly:
+        // a stale point is empty by definition.
+        if (arrivalRule && destinationGoal && e.buildSiteId < 0 && e.repairTargetId < 0 &&
+            distMilli(e.xMilli, e.yMilli, gx, gy) <= ARRIVAL_ZONE_MILLI &&
+            movementStalled(e, gx, gy)
+        ) {
+            e.pathPoints = null
+            return true
         }
         return false
+    }
+
+    /**
+     * Slice 20: windowed closing-rate bookkeeping for the arrival
+     * rule. Over each [ARRIVAL_STALL_BASE_TICKS] window, the unit's
+     * best distance to (gx, gy) must improve by at least a quarter
+     * of what free movement would have closed; if a whole window
+     * passes below that bar, the unit is counted arrived/stuck.
+     * Trickle improvements (the crowd's milli-creep) therefore
+     * cannot reset the verdict forever — they are measured, and
+     * they fail the bar. Re-arms whenever the tracked point changes.
+     */
+    private fun movementStalled(e: Entity, gx: Long, gy: Long): Boolean {
+        val d = distMilli(e.xMilli, e.yMilli, gx, gy)
+        if (e.moveStallGoalX != gx || e.moveStallGoalY != gy) {
+            e.moveStallGoalX = gx
+            e.moveStallGoalY = gy
+            e.moveBestDistMilli = d
+            e.moveWindowStartBestMilli = d
+            e.moveStallTicks = 0
+            return false
+        }
+        if (d < e.moveBestDistMilli) e.moveBestDistMilli = d
+        e.moveStallTicks++
+        val window = durationTicks(ARRIVAL_STALL_BASE_TICKS)
+        if (e.moveStallTicks < window) return false
+        val stepPerTick = e.template.speedMilliPerSec * 1000L / ticksPerSecond / 1000L
+        val bar = window.toLong() * stepPerTick / 4L
+        val improved = e.moveWindowStartBestMilli - e.moveBestDistMilli
+        if (improved >= bar) {
+            e.moveWindowStartBestMilli = e.moveBestDistMilli
+            e.moveStallTicks = 0
+            return false
+        }
+        return true
+    }
+
+    /**
+     * Slice 20: can [attacker]'s PRIMARY weapon actually hurt
+     * [target] — the target's armor multiplier for the weapon's
+     * damage type is above zero. Auto-acquisition (in range and
+     * chase) never selects a target failing this test: the measured
+     * case is Jarmen Kell's SNIPER rifle against StructureArmor
+     * (SNIPER 0% in Armor.ini) — 61 shots, 0 damage each, forever.
+     * There is no focus-fire order in the kernel (attack orders are
+     * positional attack-moves), so this rule governs ALL automatic
+     * engagement; nothing else ever set a target.
+     */
+    private fun canDamage(attacker: Entity, target: Entity): Boolean {
+        if (target.template.immortal) return false
+        val w = attacker.template.weapon ?: return false
+        return target.template.armor.multiplierFor(w.damageType) > 0
     }
 
     /**
@@ -1267,7 +2504,15 @@ class Simulation(
 
     /** Canonical final-state snapshot (alive entities + player cash), part of the digest input. */
     fun snapshot(): String = buildString {
-        for (p in _players.values) append("PLAYER ${p.id} cash=${p.cash} queued=${p.queue.size}\n")
+        for (p in _players.values) {
+            append("PLAYER ${p.id} cash=${p.cash} queued=${p.queue.size}")
+            // Slice 20: appended only when non-empty, so research-free
+            // scenarios keep their exact pre-slice-20 snapshot bytes.
+            if (p.researchedUpgrades.isNotEmpty()) {
+                append(" upgrades=${p.researchedUpgrades.sorted().joinToString(",")}")
+            }
+            append("\n")
+        }
         for (e in _entities) {
             append(
                 "ENTITY ${e.id} ${e.template.name} owner=${e.ownerId} alive=${e.alive}" +
@@ -1275,6 +2520,10 @@ class Simulation(
             )
             if (e.supplyPhase != null) append(" supply=${e.supplyPhase}:${e.supplyBoxes}")
             if (e.factoryQueue.isNotEmpty()) append(" factoryQueue=${e.factoryQueue.size}")
+            if (e.template.superweapon != null) append(" sw=${e.swChargeTicks}")
+            if (e.objectUpgrades.isNotEmpty()) {
+                append(" objUpgrades=${e.objectUpgrades.sorted().joinToString(",")}")
+            }
             append("\n")
         }
         append("TOTALS shots=$totalShotsFired damage=$totalDamageDealtMilli deaths=$totalDeaths\n")

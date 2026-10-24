@@ -67,21 +67,16 @@ class SimWorld(val map: ZhMap) {
     }
 
     /**
-     * Player start positions by player number, from the map's waypoint
-     * objects whose waypointName contains "Start" (e.g. "Player_1_Start") —
-     * the same convention the stage-2 renderer used. Values are world
-     * milli-unit coordinates of the waypoint.
+     * Player start positions by player number — the map's strict
+     * `Player_N_Start` waypoints ([ZhMap.playerStartPositions], the
+     * slice-18 census rule). Values are world milli-unit coordinates
+     * of the waypoint. The pre-slice-18 loose rule (any waypoint name
+     * containing "Start") produced identical results on every
+     * skirmish map and on both digest-gate maps, so no standing digest
+     * observes this tightening; it only strips phantom starts from
+     * campaign maps' cinematic waypoints.
      */
-    val playerStarts: Map<Int, Pair<Long, Long>> = run {
-        val out = sortedMapOf<Int, Pair<Long, Long>>()
-        for (o in map.waypoints) {
-            val wname = o.property("waypointName") as? String ?: continue
-            if (!wname.contains("Start")) continue
-            val num = wname.filter { it.isDigit() }.toIntOrNull() ?: continue
-            out[num] = (o.x * 1000).toLong() to (o.y * 1000).toLong()
-        }
-        out
-    }
+    val playerStarts: Map<Int, Pair<Long, Long>> = map.playerStartPositions
 
     /**
      * The map's placed structures as static-entity spawns: every placed

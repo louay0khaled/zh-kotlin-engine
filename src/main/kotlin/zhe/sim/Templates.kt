@@ -1,5 +1,6 @@
 package zhe.sim
 
+import zhe.ini.IniBlock
 import zhe.ini.IniDocument
 import zhe.ini.IniParser
 import java.io.File
@@ -148,6 +149,155 @@ data class SupplySpec(
     val warehouseDelayTicksPerBox: Int
 )
 
+/** The three retail superweapon delivery shapes (slice 20). */
+enum class SuperweaponKind { PARTICLE_BEAM, SCUD_STORM, NUKE }
+
+/**
+ * Slice 20: a superweapon structure's resolved firing spec — every
+ * number from the real INI chain (the owning Object's special-power
+ * module → its SpecialPower template's ReloadTime → the payload
+ * weapon chain), converted to kernel units at load. The kernel
+ * applies the payload through its normal area-damage path; only the
+ * DELIVERY is scheduled (see Simulation.fireSuperweapon):
+ *
+ *  - PARTICLE_BEAM — [pulses] area hits of [damagePerPulseMilli]
+ *    each, spread evenly over the firing duration, radius
+ *    [payloadRadiusMilli] (the trail-remnant weapon's
+ *    PrimaryDamageRadius × the update module's DamageRadiusScalar —
+ *    the derivation is documented at the parse site).
+ *  - SCUD_STORM — [projectiles] impacts at the target plus the
+ *    weapon's own ScatterTarget fractional offsets ×
+ *    ScatterTargetScalar; the first lands after
+ *    [firstDelayTicks] (the firing weapon's PreAttackDelay,
+ *    PER_CLIP), the rest every [delayBetweenTicks] (the
+ *    deterministic midpoint of DelayBetweenShots Min/Max — the
+ *    retail value is a random range; the kernel has no randomness).
+ *  - NUKE — one impact after [firstDelayTicks] (the missile's
+ *    NeutronMissileUpdate SpecialSpeedTime + the single damaging
+ *    slow-death ring's Delay — an anchored approximation of the
+ *    missile's flight + death sequence), with linear falloff:
+ *    [damagePerPulseMilli] inside [falloffInnerRadiusMilli],
+ *    down to [falloffMinDamageMilli] at [payloadRadiusMilli].
+ */
+data class SuperweaponSpec(
+    val kind: SuperweaponKind,
+    /** The SpecialPower template name (data case), e.g. SuperweaponScudStorm. */
+    val powerName: String,
+    /** SpecialPower ReloadTime in base ticks: the full charge from empty to ready. */
+    val reloadTicks: Int,
+    val damageType: String,
+    /** Per-pulse (beam) / per-missile (scud) / at-centre (nuke) damage, milli-units. */
+    val damagePerPulseMilli: Long,
+    /** Damage radius, milli-units (nuke: the damaging ring's OuterRadius). */
+    val payloadRadiusMilli: Long,
+    /** Beam only: number of pulses over the firing duration. */
+    val pulses: Int = 1,
+    /** Beam only: total firing duration in base ticks (pulse k lands at k × duration / pulses). */
+    val firingDurationTicks: Int = 0,
+    /** Scud only: number of missile impacts. */
+    val projectiles: Int = 1,
+    /** Scud/nuke: ticks from launch to the first impact, in base ticks. */
+    val firstDelayTicks: Int = 0,
+    /** Scud only: ticks between impacts, in base ticks. */
+    val delayBetweenTicks: Int = 0,
+    /** Scud only: absolute impact offsets (milli-units) from the target point, in data order. */
+    val scatterOffsetsMilli: List<Pair<Long, Long>> = emptyList(),
+    /** Nuke only: radius inside which damage is full, milli-units. */
+    val falloffInnerRadiusMilli: Long = 0,
+    /** Nuke only: damage at the outer edge, milli-units. */
+    val falloffMinDamageMilli: Long = 0
+)
+
+/** Slice 20: one `Upgrade` block of Upgrade.ini, resolved. */
+data class UpgradeStats(
+    /** The upgrade template name (data case), e.g. Upgrade_AmericaAdvancedControlRods. */
+    val name: String,
+    /** The block's own `Type` field verbatim (OBJECT / PLAYER / …), when it declares one. */
+    val declaredType: String?,
+    val buildCost: Int,
+    /** BuildTime (seconds in the data) in base ticks. */
+    val buildTimeTicks: Int
+)
+
+/** Slice 20: who an upgrade's researched state belongs to, from its CommandButton's Command. */
+enum class ResearchScope { PLAYER, OBJECT }
+
+/** Slice 20: one research button of one command set, resolved. */
+data class ResearchOption(
+    val upgradeName: String,
+    val scope: ResearchScope
+)
+
+/**
+ * Slice 20: the upgrade/research graph, resolved from the real INI
+ * chain the same way [ProductionGraph] resolves products:
+ *
+ *   Upgrade.ini blocks → the catalog ([upgrades]).
+ *   CommandSet slots → CommandButton blocks with Command =
+ *   PLAYER_UPGRADE / OBJECT_UPGRADE and an `Upgrade =` field →
+ *   per-set research options ([contentsBySet]), alongside the set's
+ *   UNIT_BUILD products (the exact production-graph rules, so the
+ *   base-set contents are identical by construction).
+ *   Object `CommandSetUpgrade` modules → per-object set swaps
+ *   ([swapsByObject]): when the swap's TriggeredBy upgrade is
+ *   researched (by the factory's owner for PLAYER scope, by the
+ *   factory entity itself for OBJECT scope), that object's
+ *   effective command set becomes the swap's — in module order, so
+ *   a later module wins over an earlier one.
+ *
+ * Category-(ب) honesty: an upgrade's STAT effects (weapon/armor
+ * PLAYER_UPGRADE condition sets, WeaponBonus fields, add-on
+ * objects) are NOT modeled — the data does not name which upgrade
+ * a `Conditions = PLAYER_UPGRADE` set belongs to; that binding is
+ * engine-internal in retail. Those upgrades research and record
+ * exactly like the rest; their absence of effect is declared in
+ * the README, never faked. The effects the kernel DOES apply are
+ * the research state itself, the PowerPlantUpgrade EnergyBonus
+ * link, and these command-set swaps (availability effects).
+ */
+class ResearchGraph(
+    /** Upgrade name (lowercase) → its stats. */
+    val upgrades: Map<String, UpgradeStats>,
+    /** Command set name (lowercase) → (product object names, research options), slot order. */
+    val contentsBySet: Map<String, Pair<List<String>, List<ResearchOption>>>,
+    /** Object template name (lowercase) → (TriggeredBy upgrade name, replacement set name), module order. */
+    val swapsByObject: Map<String, List<Pair<String, String>>>,
+    /** Object template name (lowercase) → its base command set name (lowercase). */
+    val baseSetByObject: Map<String, String>
+) {
+    fun upgrade(name: String): UpgradeStats? = upgrades[name.lowercase()]
+
+    /** Research options of a command set (empty for an unknown set). */
+    fun researchOptionsOf(setName: String?): List<ResearchOption> =
+        setName?.let { contentsBySet[it.lowercase()]?.second } ?: emptyList()
+
+    /** Product object names of a command set (empty for an unknown set). */
+    fun productsOf(setName: String?): List<String> =
+        setName?.let { contentsBySet[it.lowercase()]?.first } ?: emptyList()
+
+    /**
+     * The effective command set name for [objectName] given the
+     * researched state visible to one factory entity: its owner's
+     * PLAYER-scope set and the entity's own OBJECT-scope set.
+     */
+    fun effectiveSetName(
+        objectName: String,
+        entityUpgrades: Set<String>,
+        playerUpgrades: Set<String>
+    ): String? {
+        var set = baseSetByObject[objectName.lowercase()] ?: return null
+        for ((trigger, target) in swapsByObject[objectName.lowercase()] ?: emptyList()) {
+            val key = trigger.lowercase()
+            if (key in entityUpgrades || key in playerUpgrades) set = target.lowercase()
+        }
+        return set
+    }
+
+    companion object {
+        val EMPTY = ResearchGraph(emptyMap(), emptyMap(), emptyMap(), emptyMap())
+    }
+}
+
 /** One resolved Object template with its weapon/armor chains already followed. */
 data class ObjectTemplate(
     val name: String,
@@ -155,6 +305,36 @@ data class ObjectTemplate(
     val buildCost: Int,
     /** BuildTime converted from seconds to base ticks; rescaled by a [Simulation] when consumed. */
     val buildTimeTicks: Int,
+    /**
+     * Slice 17: the Object block's `EnergyProduction` field, verbatim —
+     * POSITIVE values produce power, NEGATIVE values consume it, 0 is
+     * neutral (the Default_Object.ini comment states the sign rule:
+     * "Energy required, below 0 values produce energy" is the file's own
+     * garbled wording; the census is unambiguous — the 9 templates with
+     * E > 0 are exactly the faction power plants, and every GLA
+     * structure in the corpus carries E = 0). Absent field = 0.
+     */
+    val energyProduction: Int = 0,
+    /**
+     * Slice 17: the Object block's `EnergyBonus` field — the EXTRA
+     * production a power plant gains from its upgrade (e.g. the USA
+     * control-rods upgrade; census: AmericaPowerPlant E=5/EB=5,
+     * ChinaPowerPlant E=10/EB=5, SupW_AmericaPowerPlant E=5/EB=15).
+     * Parsed and stored; NOT applied until upgrades exist (slice 20).
+     */
+    val energyBonus: Int = 0,
+    /** Slice 17: `GeometryMinorRadius`, milli-units; null when undeclared. */
+    val geometryMinorRadiusMilli: Long? = null,
+    /** Slice 17: the `Geometry` shape token (BOX / CYLINDER / ...), verbatim; null when undeclared. */
+    val geometryShape: String? = null,
+    /**
+     * Slice 17: `RepairHealthPercentPerSecond` of the template's
+     * builder-AI module (`DozerAIUpdate` for dozers, `WorkerAIUpdate`
+     * for the GLA worker), in ten-thousandths of the TARGET's max
+     * health per second (2% = 200). Census: all three retail builders
+     * carry exactly 2%. 0 for non-builders.
+     */
+    val repairPercentPerSecondTenThousandths: Int = 0,
     /** Body module MaxHealth, milli-units; null when the object has no Body/MaxHealth. */
     val maxHealthMilli: Long?,
     val kindOf: Set<String>,
@@ -172,13 +352,87 @@ data class ObjectTemplate(
     /** Non-null when the template is a supply hauler (a harvester-AI module is present). */
     val supplySpec: SupplySpec? = null,
     /** The object's base `CommandSet = <name>` field, if any (production graph input). */
-    val commandSetName: String? = null
+    val commandSetName: String? = null,
+    /**
+     * Slice 20 (part 0): true when the object's Body module class is
+     * `ImmortalBody` — retail's un-damageable fixture bodies (census:
+     * the AngryMobNexus map spawners, MaxHealth 99999.0; the nexus is
+     * a mob SPAWN POINT, not a combatant — the mob members it would
+     * spawn are a module system the kernel does not model). Such an
+     * entity takes no damage, is never auto-acquired as a target and
+     * does not count as a surviving force for elimination.
+     */
+    val immortal: Boolean = false,
+    /**
+     * Slice 20: the resolved superweapon spec when this object is a
+     * superweapon structure (carries an OCLSpecialPower or
+     * ParticleUplinkCannonUpdate module whose chain resolved);
+     * null for everything else.
+     */
+    val superweapon: SuperweaponSpec? = null,
+    /**
+     * Slice 20: the upgrade name that triggers this object's
+     * `PowerPlantUpgrade` module (its `TriggeredBy` field): when the
+     * upgrade is researched ON THIS ENTITY (OBJECT scope), the
+     * plant's [energyBonus] joins its [energyProduction] in the
+     * power accounting. Null when the object has no such module.
+     * (ChinaPowerPlant declares an EnergyBonus but NO
+     * PowerPlantUpgrade module — its file comment assigns the bonus
+     * to the player-triggered overcharge ability instead — so it
+     * stays null there and the bonus is never applied to it.)
+     */
+    val energyUpgradeName: String? = null
 ) {
     val isStructure: Boolean get() = "STRUCTURE" in kindOf
 }
 
 /** Harvester-AI module classes whose fields define a [SupplySpec] (shared retail schema). */
 val SUPPLY_AI_MODULES: Set<String> = setOf("SupplyTruckAIUpdate", "ChinookAIUpdate", "WorkerAIUpdate")
+
+/** Builder-AI module classes whose `RepairHealthPercentPerSecond` field defines a template's repair rate (slice 17). */
+val BUILDER_AI_MODULES: Set<String> = setOf("DozerAIUpdate", "WorkerAIUpdate")
+
+/**
+ * The builder→structure graph (slice 17), resolved from the real INI
+ * data through the retail chain the dozer/worker command bars use:
+ *
+ *   Object.`CommandSet` field → CommandSet block (numbered slots, in
+ *   slot order) → CommandButton block → its `Object` field, keeping
+ *   only buttons whose `Command` is `DOZER_CONSTRUCT`.
+ *
+ * Census: 192 DOZER_CONSTRUCT buttons exist in CommandButton.ini; the
+ * three retail builders resolve to 11 (America dozer), 12 (China
+ * dozer) and 10 (GLA worker) structures respectively, in slot order.
+ * Products that do not resolve to a known STRUCTURE Object template
+ * are dropped, and duplicates within one palette keep their first
+ * slot position.
+ */
+class ConstructionGraph(
+    /** Builder template name (original case) → structure template names in CommandSet slot order. */
+    val structuresByBuilder: Map<String, List<String>>,
+    /** Structure template name (original case) → builder template names that can raise it. */
+    val buildersByStructure: Map<String, List<String>>
+) {
+    /** Structures a builder template can raise (case-insensitive), slot order; empty for non-builders. */
+    fun structuresOf(builderTemplateName: String): List<String> =
+        structuresByBuilder.entries
+            .firstOrNull { it.key.equals(builderTemplateName, ignoreCase = true) }?.value
+            ?: emptyList()
+
+    /** The graph resolved against a loaded DB: builder template name (lowercase) → structure templates. */
+    fun resolve(db: TemplateDb): Map<String, List<ObjectTemplate>> {
+        val out = LinkedHashMap<String, List<ObjectTemplate>>()
+        for ((builder, structures) in structuresByBuilder) {
+            val resolved = structures.mapNotNull { db.objectTemplate(it) }
+            if (resolved.isNotEmpty()) out[builder.lowercase()] = resolved
+        }
+        return out
+    }
+
+    companion object {
+        val EMPTY = ConstructionGraph(emptyMap(), emptyMap())
+    }
+}
 
 /**
  * The producer→product graph, resolved from the real INI data through
@@ -223,6 +477,110 @@ class ProductionGraph(
 }
 
 /**
+ * Slice 21: compose same-name Object blocks the way the retail engine
+ * composes them — a later block is a PARTIAL override, not a wholesale
+ * replacement. The Community Patch's object files are authored for
+ * exactly this: e.g. its `AirF_AmericaAirfield.ini` is 1,059 lines of
+ * Draw/presentation modules with no Side/BuildCost/Body at all — under
+ * wholesale replacement the template collapses to a null-field shell,
+ * while the patched game (and the engine's own template manager, which
+ * looks the template up by name and parses the new block INTO it)
+ * keeps every field/module the override does not mention.
+ *
+ * Composition rules, applied in encounter order; the composed block
+ * sits at its first occurrence's position:
+ *  - scalar fields: the later block's value list for a key replaces
+ *    the earlier one's; unmentioned keys persist;
+ *  - NAMED children (modules — `Draw/Behavior/Body/… = Class Tag`):
+ *    replaced by (kind, tag) identity at the earlier position; new
+ *    tags append in order;
+ *  - UNNAMED children: keyed by (kind, `Conditions` field) — the
+ *    condition is the identity the data model itself uses for
+ *    WeaponSet/ArmorSet variants, so a patch block redefining only
+ *    the PLAYER_UPGRADE armor set leaves the NONE set standing (the
+ *    patch's ArmsDealer blocks do exactly this); children without a
+ *    Conditions field (Prerequisites, UnitSpecificSounds) key by
+ *    kind alone and replace as a group. New keys append.
+ *
+ * Non-Object blocks and nameless blocks pass through untouched. Used
+ * ONLY when a patch layer is being applied (see [TemplateDb.load]);
+ * the retail-only path keeps the historically proven wholesale
+ * behavior bit-for-bit.
+ */
+fun mergeObjectBlocks(blocks: List<IniBlock>): List<IniBlock> {
+    val out = ArrayList<IniBlock>()
+    val posByKey = HashMap<String, Int>()
+    for (b in blocks) {
+        val key = if (b.kind.equals("Object", ignoreCase = true)) b.name?.lowercase() else null
+        if (key == null) {
+            out += b
+            continue
+        }
+        val pos = posByKey[key]
+        if (pos == null) {
+            posByKey[key] = out.size
+            out += b
+        } else {
+            out[pos] = composeObjectBlock(out[pos], b)
+        }
+    }
+    return out
+}
+
+private fun composeObjectBlock(base: IniBlock, over: IniBlock): IniBlock {
+    val fields = LinkedHashMap<String, List<String>>(base.fields)
+    for ((k, v) in over.fields) fields[k] = v
+
+    // Unnamed-child identity: (kind, Conditions) — see mergeObjectBlocks.
+    fun unnamedKey(c: IniBlock): String =
+        c.kind.lowercase() + "|" + (c.field("conditions")?.trim()?.uppercase() ?: "")
+
+    val overNamed = HashMap<String, IniBlock>()
+    val overUnnamedGroups = LinkedHashMap<String, MutableList<IniBlock>>()
+    for (c in over.children) {
+        val n = c.name
+        if (n != null) overNamed[c.kind.lowercase() + "|" + n.lowercase()] = c
+        else overUnnamedGroups.getOrPut(unnamedKey(c)) { ArrayList() } += c
+    }
+    val children = ArrayList<IniBlock>()
+    val usedNamed = HashSet<String>()
+    val emittedUnnamed = HashSet<String>()
+    for (c in base.children) {
+        val n = c.name
+        if (n != null) {
+            val ck = c.kind.lowercase() + "|" + n.lowercase()
+            val rep = overNamed[ck]
+            if (rep != null) {
+                children += rep
+                usedNamed += ck
+            } else {
+                children += c
+            }
+        } else {
+            val ck = unnamedKey(c)
+            val group = overUnnamedGroups[ck]
+            if (group != null) {
+                if (emittedUnnamed.add(ck)) children += group
+            } else {
+                children += c
+            }
+        }
+    }
+    for (c in over.children) {
+        val n = c.name ?: continue
+        val ck = c.kind.lowercase() + "|" + n.lowercase()
+        if (ck !in usedNamed && overNamed[ck] === c) {
+            children += c
+            usedNamed += ck
+        }
+    }
+    for ((ck, group) in overUnnamedGroups) {
+        if (ck !in emittedUnnamed) children += group
+    }
+    return IniBlock(base.kind, base.name, base.moduleClass, fields, children, base.headerLine)
+}
+
+/**
  * The template database: every Object/Weapon/Armor/Locomotor template of the
  * extract set, keyed case-insensitively by template name.
  */
@@ -238,7 +596,35 @@ class TemplateDb private constructor(
     /** Provenance notes for the loader's decisions (definition order, overrides). */
     val notes: List<String>,
     /** Producer→product graph (CommandSet → UNIT_BUILD CommandButton chain); empty when no CommandSet data was loaded. */
-    val productions: ProductionGraph = ProductionGraph.EMPTY
+    val productions: ProductionGraph = ProductionGraph.EMPTY,
+    /** Builder→structure graph (CommandSet → DOZER_CONSTRUCT CommandButton chain, slice 17); empty when no CommandSet data was loaded. */
+    val constructions: ConstructionGraph = ConstructionGraph.EMPTY,
+    /** Slice 20: the upgrade/research graph (Upgrade.ini + research buttons + CommandSetUpgrade swaps); empty when no upgrade data was loaded. */
+    val research: ResearchGraph = ResearchGraph.EMPTY,
+    /**
+     * GameData.ini `MinLowEnergyProductionSpeed` (0.5 in the extract
+     * set) in ten-thousandths: the production speed factor of a
+     * low-power side producing NOTHING. The default is the measured
+     * retail value, used when a document set carries no GameData.
+     */
+    val minLowEnergyProductionSpeedTenThousandths: Int = 5_000,
+    /** GameData.ini `MaxLowEnergyProductionSpeed` (0.8 measured): the low-power factor as coverage approaches 100%. */
+    val maxLowEnergyProductionSpeedTenThousandths: Int = 8_000,
+    /** GameData.ini `LowEnergyPenaltyModifier` (1.0 measured): a final multiplier on the low-power factor. */
+    val lowEnergyPenaltyModifierTenThousandths: Int = 10_000,
+    /** GameData.ini `BuildSpeed` (1.0 measured), milli-units: global construction-speed divisor. */
+    val buildSpeedMilli: Long = 1_000L,
+    /** GameData.ini `MinDistFromEdgeOfMapForBuild` (30.0 measured), milli-units: structures may not be placed closer to the playable edge. */
+    val minDistFromEdgeOfMapForBuildMilli: Long = 30_000L,
+    /** GameData.ini `AllowedHeightVariationForBuilding` (10.0 measured), milli-units: max ground-height spread across a build footprint. */
+    val allowedHeightVariationForBuildingMilli: Long = 10_000L,
+    /**
+     * GameData.ini `SupplyBuildBorder` (20.0 measured), milli-units:
+     * the minimum footprint gap between a CANNOT_BUILD_NEAR_SUPPLIES
+     * template (every FS_SUPPLY_CENTER in the corpus carries that
+     * KindOf — 15 of 15) and any supply source.
+     */
+    val supplyBuildBorderMilli: Long = 20_000L
 ) {
     fun objectTemplate(name: String): ObjectTemplate? = objects[name.lowercase()]
 
@@ -256,7 +642,10 @@ class TemplateDb private constructor(
             locomotorDoc: IniDocument?,
             gameDataDoc: IniDocument?,
             commandSetDoc: IniDocument? = null,
-            commandButtonDocs: List<IniDocument> = emptyList()
+            commandButtonDocs: List<IniDocument> = emptyList(),
+            specialPowerDoc: IniDocument? = null,
+            objectCreationListDoc: IniDocument? = null,
+            upgradeDoc: IniDocument? = null
         ): TemplateDb {
             val notes = mutableListOf<String>()
 
@@ -315,16 +704,21 @@ class TemplateDb private constructor(
                 // Locomotor sets the speed. Resolve that chain instead of
                 // letting the missile crawl at 1 unit/sec.
                 var speed = rawSpeed
-                var projectileObjectName: String? = null
+                // Slice 20: the ProjectileObject field is recorded for
+                // EVERY weapon that declares one (the superweapon
+                // payload chains follow it); previously it was only
+                // kept when the speed had to be resolved through it.
+                // Nothing outside this file reads the field, so the
+                // wider recording cannot change simulation behaviour.
+                var projectileObjectName: String? = b.field("projectileobject")?.trim()
+                    ?.takeIf { it.isNotEmpty() && !it.equals("None", ignoreCase = true) }
                 if (rawSpeed <= 1000L) {
-                    val projObj = b.field("projectileobject")?.trim()
-                        ?.takeIf { it.isNotEmpty() && !it.equals("None", ignoreCase = true) }
+                    val projObj = projectileObjectName
                     val locoSpeed = projObj
                         ?.let { objectLocomotors[it.lowercase()] }
                         ?.let { locomotors[it.lowercase()] }
                     if (locoSpeed != null && locoSpeed > 0) {
                         speed = locoSpeed
-                        projectileObjectName = projObj
                         projectileSpeedResolutions++
                     }
                 }
@@ -346,8 +740,99 @@ class TemplateDb private constructor(
                 notes += "weapon projectile speeds resolved via ProjectileObject locomotor: $projectileSpeedResolutions"
             }
 
+            // ---- Slice 20: superweapon chains (SpecialPower reload
+            // times, ObjectCreationList blocks, raw weapon blocks for
+            // the fields WeaponStats does not carry, and per-object
+            // pre-passes for the payload chains) ----
+            val specialPowerReloadMs = LinkedHashMap<String, Long>()
+            specialPowerDoc?.blocks("SpecialPower")?.forEach { b ->
+                val n = b.name ?: return@forEach
+                b.field("reloadtime")?.let { specialPowerReloadMs[n.lowercase()] = parseLeadingLong(it) }
+            }
+            val oclBlocks = LinkedHashMap<String, IniBlock>()
+            objectCreationListDoc?.blocks("ObjectCreationList")?.forEach { b ->
+                val n = b.name ?: return@forEach
+                oclBlocks[n.lowercase()] = b
+            }
+            val rawWeaponBlocks = LinkedHashMap<String, IniBlock>()
+            weaponDoc?.blocks("Weapon")?.forEach { b ->
+                val n = b.name ?: return@forEach
+                rawWeaponBlocks[n.lowercase()] = b
+            }
+            // Object name -> PRIMARY weapon name of its Conditions=None
+            // WeaponSet (the beam's trail-remnant chain).
+            val objectPrimaryWeapon = LinkedHashMap<String, String>()
+            // Object name -> DeathWeapon of its first
+            // FireWeaponWhenDeadBehavior (the scud missile's payload).
+            val objectDeathWeapon = LinkedHashMap<String, String>()
+            // Object name -> NeutronMissileUpdate SpecialSpeedTime, ms
+            // (the nuke missile's flight-time anchor).
+            val objectSpecialSpeedMs = LinkedHashMap<String, Long>()
+            // Object name -> the damaging ring of its *SlowDeathBehavior
+            // (delay ms, inner/outer radius milli, max/min damage milli).
+            val objectBlastRing = LinkedHashMap<String, LongArray>()
+            for (doc in objectDocs) {
+                for (b in doc.blocks("Object")) {
+                    val n = b.name?.lowercase() ?: continue
+                    for (ws in b.children("WeaponSet")) {
+                        val cond = ws.field("conditions")?.trim()
+                        if (cond != null && !cond.equals("None", ignoreCase = true)) continue
+                        for (v in ws.fieldAll("weapon")) {
+                            val tok = v.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                            if (tok.size >= 2 && tok[0].equals("PRIMARY", ignoreCase = true) &&
+                                !tok[1].equals("None", ignoreCase = true)
+                            ) {
+                                objectPrimaryWeapon.putIfAbsent(n, tok[1])
+                                break
+                            }
+                        }
+                        if (n in objectPrimaryWeapon) break
+                    }
+                    for (beh in b.children("Behavior")) {
+                        val mc = beh.moduleClass ?: continue
+                        // The beam's trail remnant carries its weapon
+                        // in a FireWeaponUpdate module, not a WeaponSet
+                        // (measured: ParticleUplinkCannonTrailRemnant).
+                        if (mc.equals("FireWeaponUpdate", ignoreCase = true)) {
+                            beh.field("weapon")?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                                objectPrimaryWeapon.putIfAbsent(n, it)
+                            }
+                        }
+                        if (mc.equals("FireWeaponWhenDeadBehavior", ignoreCase = true) &&
+                            beh.field("deathweapon") != null
+                        ) {
+                            objectDeathWeapon.putIfAbsent(n, beh.field("deathweapon")!!.trim())
+                        }
+                        if (mc.equals("NeutronMissileUpdate", ignoreCase = true)) {
+                            beh.field("specialspeedtime")?.let {
+                                objectSpecialSpeedMs.putIfAbsent(n, parseLeadingLong(it))
+                            }
+                        }
+                        if (mc.endsWith("SlowDeathBehavior", ignoreCase = true)) {
+                            var best: LongArray? = null
+                            for (ring in 1..12) {
+                                val max = beh.field("blast${ring}maxdamage")
+                                    ?.let { parseMilli(it) } ?: continue
+                                if (max <= 0) continue
+                                val cand = longArrayOf(
+                                    beh.field("blast${ring}delay")?.let { parseLeadingLong(it) } ?: 0L,
+                                    beh.field("blast${ring}innerradius")?.let { parseMilli(it) } ?: 0L,
+                                    beh.field("blast${ring}outerradius")?.let { parseMilli(it) } ?: 0L,
+                                    max,
+                                    beh.field("blast${ring}mindamage")?.let { parseMilli(it) } ?: 0L
+                                )
+                                if (best == null || cand[3] > best[3]) best = cand
+                            }
+                            if (best != null) objectBlastRing.putIfAbsent(n, best)
+                        }
+                    }
+                }
+            }
+
             // ---- Object files ----
             val objects = LinkedHashMap<String, ObjectTemplate>()
+            // Slice 20: CommandSetUpgrade swaps per object (module order).
+            val swapsRaw = LinkedHashMap<String, MutableList<Pair<String, String>>>()
             var objectBlocks = 0
             for (doc in objectDocs) {
                 for (b in doc.blocks("Object")) {
@@ -357,6 +842,7 @@ class TemplateDb private constructor(
                     // Body module: MaxHealth / InitialHealth.
                     val body = b.children("Body").firstOrNull()
                     val maxHealth = body?.field("maxhealth")?.let { parseMilli(it) }
+                    val immortal = body?.moduleClass?.equals("ImmortalBody", ignoreCase = true) == true
 
                     // WeaponSet with Conditions = None (the base set): PRIMARY slot.
                     var weaponName: String? = null
@@ -418,11 +904,190 @@ class TemplateDb private constructor(
                         )
                     }
 
+                    // Builder-AI module (slice 17): the repair rate a
+                    // dozer/worker applies to a structure it services.
+                    var repairPct = 0
+                    for (beh in b.children("Behavior")) {
+                        if (beh.moduleClass == null ||
+                            BUILDER_AI_MODULES.none { it.equals(beh.moduleClass, ignoreCase = true) }
+                        ) continue
+                        repairPct = beh.field("repairhealthpercentpersecond")
+                            ?.let { parsePercentTenThousandths(it) } ?: 0
+                        if (repairPct > 0) break
+                    }
+
+                    // Slice 20: PowerPlantUpgrade link + CommandSetUpgrade
+                    // swaps + the superweapon module chain.
+                    var energyUpgradeName: String? = null
+                    var superweapon: SuperweaponSpec? = null
+                    for (beh in b.children("Behavior")) {
+                        val mc = beh.moduleClass ?: continue
+                        when {
+                            mc.equals("PowerPlantUpgrade", ignoreCase = true) ->
+                                energyUpgradeName = beh.field("triggeredby")?.trim()
+                                    ?.takeIf { it.isNotEmpty() }
+                            mc.equals("CommandSetUpgrade", ignoreCase = true) -> {
+                                val trig = beh.field("triggeredby")?.trim()
+                                val set = beh.field("commandset")?.trim()
+                                if (!trig.isNullOrEmpty() && !set.isNullOrEmpty()) {
+                                    swapsRaw.getOrPut(name.lowercase()) { ArrayList() } += trig to set
+                                }
+                            }
+                            mc.equals("ParticleUplinkCannonUpdate", ignoreCase = true) -> {
+                                val power = beh.field("specialpowertemplate")?.trim()
+                                val reloadMs = power?.let { specialPowerReloadMs[it.lowercase()] }
+                                val remnant = beh.field("damagepulseremnantobjectname")?.trim()
+                                val remnantWeapon = remnant
+                                    ?.let { objectPrimaryWeapon[it.lowercase()] }
+                                    ?.let { weapons[it.lowercase()] }
+                                val pulses = beh.field("totaldamagepulses")
+                                    ?.let { parseLeadingLong(it).toInt() } ?: 0
+                                val dps = beh.field("damagepersecond")
+                                    ?.let { parseMilli(it) } ?: 0L
+                                val scalar = beh.field("damageradiusscalar")
+                                    ?.let { parseMilli(it) } ?: 0L
+                                if (power != null && reloadMs != null && remnantWeapon != null &&
+                                    pulses > 0 && dps > 0
+                                ) {
+                                    // Payload derivation (data-verbatim):
+                                    // DamagePerSecond over TotalDamagePulses
+                                    // pulses across TotalFiringTime — the
+                                    // per-second damage is dealt by the
+                                    // pulses of one second, so each pulse
+                                    // carries DPS x 1000ms / pulsesPerSecond
+                                    // where pulsesPerSecond = pulses /
+                                    // (TotalFiringTime seconds) — with the
+                                    // retail numbers (400 DPS, 40 pulses,
+                                    // 10000 ms) that is 400 x 1000 / 4 =
+                                    // 100 per pulse. Radius = the remnant
+                                    // weapon's PrimaryDamageRadius (10)
+                                    // x DamageRadiusScalar (3.4) = 34.
+                                    val firingMs = beh.field("totalfiringtime")
+                                        ?.let { parseLeadingLong(it) } ?: 0L
+                                    val perPulse = if (firingMs > 0) {
+                                        dps * firingMs / (pulses * 1000L)
+                                    } else {
+                                        0L
+                                    }
+                                    superweapon = SuperweaponSpec(
+                                        kind = SuperweaponKind.PARTICLE_BEAM,
+                                        powerName = power,
+                                        reloadTicks = msecToTicks(reloadMs),
+                                        damageType = beh.field("damagetype")?.trim()?.uppercase()
+                                            ?: "PARTICLE_BEAM",
+                                        damagePerPulseMilli = perPulse,
+                                        payloadRadiusMilli =
+                                            remnantWeapon.damageRadiusMilli * scalar / 1000L,
+                                        pulses = pulses,
+                                        firingDurationTicks = msecToTicks(firingMs)
+                                    )
+                                }
+                            }
+                            mc.equals("OCLSpecialPower", ignoreCase = true) -> {
+                                val power = beh.field("specialpowertemplate")?.trim()
+                                val reloadMs = power?.let { specialPowerReloadMs[it.lowercase()] }
+                                val ocl = beh.field("ocl")?.trim()
+                                    ?.let { oclBlocks[it.lowercase()] }
+                                if (power != null && reloadMs != null && ocl != null) {
+                                    val attack = ocl.children.firstOrNull {
+                                        it.kind.equals("Attack", ignoreCase = true)
+                                    }
+                                    val fireWeapon = ocl.children.firstOrNull {
+                                        it.kind.equals("FireWeapon", ignoreCase = true)
+                                    }
+                                    if (attack != null) {
+                                        // SCUD pattern: the building's OWN
+                                        // primary weapon fires the missiles;
+                                        // the payload is the missile's
+                                        // DeathWeapon.
+                                        val shots = attack.field("numberofshots")
+                                            ?.let { parseLeadingLong(it).toInt() } ?: 0
+                                        val raw = weaponName?.let { rawWeaponBlocks[it.lowercase()] }
+                                        val firing = weaponName?.let { weapons[it.lowercase()] }
+                                        val death = firing?.projectileObjectName
+                                            ?.let { objectDeathWeapon[it.lowercase()] }
+                                            ?.let { weapons[it.lowercase()] }
+                                        if (shots > 0 && raw != null && death != null) {
+                                            val preMs = raw.field("preattackdelay")
+                                                ?.let { parseLeadingLong(it) } ?: 0L
+                                            val betweenTok = raw.field("delaybetweenshots")
+                                                ?.trim()?.split(Regex("\\s+"))
+                                                ?.mapNotNull { it.substringAfter(':').toLongOrNull() }
+                                                ?: emptyList()
+                                            val betweenMs = if (betweenTok.size >= 2) {
+                                                (betweenTok[0] + betweenTok[1]) / 2
+                                            } else {
+                                                betweenTok.firstOrNull() ?: 0L
+                                            }
+                                            val scalarF = raw.field("scattertargetscalar")
+                                                ?.trim()?.toDoubleOrNull() ?: 0.0
+                                            val offsets = raw.fieldAll("scattertarget").map { v ->
+                                                val nums = Regex("-?\\d+\\.\\d+").findAll(v)
+                                                    .map { it.value.toDouble() }.toList()
+                                                if (nums.size >= 2) {
+                                                    Math.round(nums[0] * scalarF * 1000.0) to
+                                                        Math.round(nums[1] * scalarF * 1000.0)
+                                                } else {
+                                                    0L to 0L
+                                                }
+                                            }
+                                            superweapon = SuperweaponSpec(
+                                                kind = SuperweaponKind.SCUD_STORM,
+                                                powerName = power,
+                                                reloadTicks = msecToTicks(reloadMs),
+                                                damageType = death.damageType,
+                                                damagePerPulseMilli = death.damageMilli,
+                                                payloadRadiusMilli = death.damageRadiusMilli,
+                                                projectiles = shots,
+                                                firstDelayTicks = msecToTicks(preMs),
+                                                delayBetweenTicks = msecToTicks(betweenMs),
+                                                scatterOffsetsMilli = offsets
+                                            )
+                                        }
+                                    } else if (fireWeapon != null) {
+                                        // NUKE pattern: the OCL fires a
+                                        // weapon whose projectile flies
+                                        // (SpecialSpeedTime) and dies
+                                        // through its slow-death rings;
+                                        // the one damaging ring is the
+                                        // blast.
+                                        val wName = fireWeapon.field("weapon")?.trim()
+                                        val w = wName?.let { weapons[it.lowercase()] }
+                                        val proj = w?.projectileObjectName?.lowercase()
+                                        val speedMs = proj?.let { objectSpecialSpeedMs[it] } ?: 0L
+                                        val ring = proj?.let { objectBlastRing[it] }
+                                        if (w != null && ring != null) {
+                                            superweapon = SuperweaponSpec(
+                                                kind = SuperweaponKind.NUKE,
+                                                powerName = power,
+                                                reloadTicks = msecToTicks(reloadMs),
+                                                damageType = w.damageType,
+                                                damagePerPulseMilli = ring[3],
+                                                payloadRadiusMilli = ring[2],
+                                                firstDelayTicks = msecToTicks(speedMs + ring[0]),
+                                                falloffInnerRadiusMilli = ring[1],
+                                                falloffMinDamageMilli = ring[4]
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     objects[name.lowercase()] = ObjectTemplate(
                         name = name,
                         side = b.field("side")?.trim(),
                         buildCost = b.field("buildcost")?.let { parseLeadingLong(it).toInt() } ?: 0,
                         buildTimeTicks = msecToTicks(buildTimeMs),
+                        energyProduction =
+                            b.field("energyproduction")?.let { parseLeadingLong(it).toInt() } ?: 0,
+                        energyBonus =
+                            b.field("energybonus")?.let { parseLeadingLong(it).toInt() } ?: 0,
+                        geometryMinorRadiusMilli =
+                            b.field("geometryminorradius")?.let { parseMilli(it) },
+                        geometryShape = b.field("geometry")?.trim()?.takeIf { it.isNotEmpty() },
+                        repairPercentPerSecondTenThousandths = repairPct,
                         maxHealthMilli = maxHealth,
                         kindOf = b.field("kindof")
                             ?.split(Regex("\\s+"))?.filter { it.isNotEmpty() }
@@ -438,18 +1103,40 @@ class TemplateDb private constructor(
                             b.field("geometrymajorradius")?.let { parseMilli(it) },
                         supplySpec = supplySpec,
                         commandSetName = b.field("commandset")?.trim()
-                            ?.takeIf { it.isNotEmpty() }
+                            ?.takeIf { it.isNotEmpty() },
+                        immortal = immortal,
+                        superweapon = superweapon,
+                        energyUpgradeName = energyUpgradeName
                     )
                 }
             }
             notes += "object blocks parsed: $objectBlocks; distinct templates: ${objects.size}"
 
-            // ---- GameData.ini: DefaultStartingCash, ValuePerSupplyBox (searched across blocks) ----
+            // ---- GameData.ini: economy + slice-17 build/power constants
+            // (searched across blocks, like the cash fields). Speed
+            // factors are stored as reals (0.5 / 0.8 / 1.0): parseMilli
+            // gives thousandths, x10 makes ten-thousandths. Absent
+            // fields keep the measured retail defaults declared on
+            // TemplateDb itself. ----
             var cash = 0
             var perBox = 0
+            var minLowSpeed = 5_000
+            var maxLowSpeed = 8_000
+            var lowPenalty = 10_000
+            var buildSpeed = 1_000L
+            var edgeDist = 30_000L
+            var heightVar = 10_000L
+            var supplyBorder = 20_000L
             gameDataDoc?.blocks?.forEach { b ->
                 b.field("defaultstartingcash")?.let { cash = parseLeadingLong(it).toInt() }
                 b.field("valuepersupplybox")?.let { perBox = parseLeadingLong(it).toInt() }
+                b.field("minlowenergyproductionspeed")?.let { minLowSpeed = (parseMilli(it) * 10).toInt() }
+                b.field("maxlowenergyproductionspeed")?.let { maxLowSpeed = (parseMilli(it) * 10).toInt() }
+                b.field("lowenergypenaltymodifier")?.let { lowPenalty = (parseMilli(it) * 10).toInt() }
+                b.field("buildspeed")?.let { buildSpeed = parseMilli(it) }
+                b.field("mindistfromedgeofmapforbuild")?.let { edgeDist = parseMilli(it) }
+                b.field("allowedheightvariationforbuilding")?.let { heightVar = parseMilli(it) }
+                b.field("supplybuildborder")?.let { supplyBorder = parseMilli(it) }
             }
 
             // ---- Production graph: Object.CommandSet -> CommandSet slots
@@ -458,7 +1145,7 @@ class TemplateDb private constructor(
             // their Object field against the loaded templates. Later
             // button documents override earlier ones by name ("last
             // definition wins", as with objects). ----
-            val productions = run {
+            val graphs = run {
                 val buttons = LinkedHashMap<String, Pair<String, String?>>()
                 for (doc in commandButtonDocs) {
                     for (b in doc.blocks("CommandButton")) {
@@ -477,29 +1164,131 @@ class TemplateDb private constructor(
                 }
                 val byFactory = LinkedHashMap<String, List<String>>()
                 val byProduct = LinkedHashMap<String, MutableList<String>>()
+                val byBuilder = LinkedHashMap<String, List<String>>()
+                val byStructure = LinkedHashMap<String, MutableList<String>>()
                 for ((_, t) in objects) {
                     val csName = t.commandSetName ?: continue
                     val slotButtons = sets[csName.lowercase()] ?: continue
                     val products = ArrayList<String>()
+                    val structures = ArrayList<String>()
                     for (btnName in slotButtons) {
                         val (cmd, objName) = buttons[btnName.lowercase()] ?: continue
-                        if (!cmd.equals("UNIT_BUILD", ignoreCase = true)) continue
-                        val prod = objName?.let { objects[it.lowercase()] } ?: continue
-                        if (prod.name !in products) products += prod.name
+                        val target = objName?.let { objects[it.lowercase()] } ?: continue
+                        if (cmd.equals("UNIT_BUILD", ignoreCase = true)) {
+                            if (target.name !in products) products += target.name
+                        } else if (cmd.equals("DOZER_CONSTRUCT", ignoreCase = true) && target.isStructure) {
+                            if (target.name !in structures) structures += target.name
+                        }
                     }
                     if (products.isNotEmpty()) {
                         byFactory[t.name] = products
                         for (p in products) byProduct.getOrPut(p) { ArrayList() } += t.name
+                    }
+                    if (structures.isNotEmpty()) {
+                        byBuilder[t.name] = structures
+                        for (s in structures) byStructure.getOrPut(s) { ArrayList() } += t.name
                     }
                 }
                 if (byFactory.isNotEmpty()) {
                     notes += "production graph: ${byFactory.size} producer templates, " +
                         "${byProduct.size} distinct products (CommandSet -> UNIT_BUILD button chain)"
                 }
-                ProductionGraph(byFactory, byProduct)
+                if (byBuilder.isNotEmpty()) {
+                    notes += "construction graph: ${byBuilder.size} builder templates, " +
+                        "${byStructure.size} distinct structures (CommandSet -> DOZER_CONSTRUCT button chain)"
+                }
+                ProductionGraph(byFactory, byProduct) to ConstructionGraph(byBuilder, byStructure)
             }
 
-            return TemplateDb(objects, weapons, armors, locomotors, cash, perBox, notes, productions)
+            // ---- Slice 20: the research graph — the Upgrade.ini
+            // catalog, per-set contents (products with the exact
+            // production-graph rules + research options from the
+            // upgrade buttons) and the CommandSetUpgrade swaps
+            // captured in the object loop. ----
+            val research = run {
+                val catalog = LinkedHashMap<String, UpgradeStats>()
+                upgradeDoc?.blocks("Upgrade")?.forEach { b ->
+                    val n = b.name ?: return@forEach
+                    catalog[n.lowercase()] = UpgradeStats(
+                        name = n,
+                        declaredType = b.field("type")?.trim()?.takeIf { it.isNotEmpty() },
+                        buildCost = b.field("buildcost")?.let { parseLeadingLong(it).toInt() } ?: 0,
+                        buildTimeTicks = msecToTicks(
+                            b.field("buildtime")?.let { parseMilli(it) } ?: 0L
+                        )
+                    )
+                }
+                val buttons = LinkedHashMap<String, Triple<String, String?, String?>>()
+                for (doc in commandButtonDocs) {
+                    for (b in doc.blocks("CommandButton")) {
+                        val n = b.name ?: continue
+                        buttons[n.lowercase()] = Triple(
+                            b.field("command")?.trim() ?: "",
+                            b.field("object")?.trim(),
+                            b.field("upgrade")?.trim()
+                        )
+                    }
+                }
+                val sets = LinkedHashMap<String, List<String>>()
+                commandSetDoc?.blocks("CommandSet")?.forEach { b ->
+                    val n = b.name ?: return@forEach
+                    sets[n.lowercase()] = b.fields.entries
+                        .mapNotNull { (k, v) -> k.toIntOrNull()?.let { slot -> slot to v.firstOrNull() } }
+                        .sortedBy { it.first }
+                        .mapNotNull { it.second?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                }
+                val contents = LinkedHashMap<String, Pair<List<String>, List<ResearchOption>>>()
+                for ((setName, slotButtons) in sets) {
+                    val products = ArrayList<String>()
+                    val options = ArrayList<ResearchOption>()
+                    val seenOptions = HashSet<String>()
+                    for (btnName in slotButtons) {
+                        val (cmd, objName, upgName) = buttons[btnName.lowercase()] ?: continue
+                        if (cmd.equals("UNIT_BUILD", ignoreCase = true)) {
+                            val target = objName?.let { objects[it.lowercase()] } ?: continue
+                            if (target.name !in products) products += target.name
+                        } else if (cmd.equals("PLAYER_UPGRADE", ignoreCase = true) ||
+                            cmd.equals("OBJECT_UPGRADE", ignoreCase = true)
+                        ) {
+                            val upg = upgName?.let { catalog[it.lowercase()] } ?: continue
+                            if (!seenOptions.add(upg.name.lowercase())) continue
+                            options += ResearchOption(
+                                upg.name,
+                                if (cmd.equals("PLAYER_UPGRADE", ignoreCase = true)) {
+                                    ResearchScope.PLAYER
+                                } else {
+                                    ResearchScope.OBJECT
+                                }
+                            )
+                        }
+                    }
+                    if (products.isNotEmpty() || options.isNotEmpty()) {
+                        contents[setName] = products to options
+                    }
+                }
+                val baseSets = LinkedHashMap<String, String>()
+                for ((key, t) in objects) {
+                    t.commandSetName?.let { baseSets[key] = it.lowercase() }
+                }
+                if (catalog.isNotEmpty()) {
+                    notes += "research graph: ${catalog.size} upgrades, " +
+                        "${contents.values.sumOf { it.second.size }} research options across " +
+                        "${contents.size} command sets, ${swapsRaw.values.sumOf { it.size }} command-set swaps"
+                }
+                val swResolved = LinkedHashMap<String, List<Pair<String, String>>>()
+                for ((obj, swaps) in swapsRaw) {
+                    swResolved[obj] = swaps.map { (trig, set) -> trig to set.lowercase() }
+                }
+                ResearchGraph(catalog, contents, swResolved, baseSets)
+            }
+            val swCount = objects.values.count { it.superweapon != null }
+            if (swCount > 0) notes += "superweapon specs resolved: $swCount"
+
+            return TemplateDb(
+                objects, weapons, armors, locomotors, cash, perBox, notes,
+                graphs.first, graphs.second, research,
+                minLowSpeed, maxLowSpeed, lowPenalty, buildSpeed, edgeDist, heightVar, supplyBorder
+            )
         }
 
         /**
@@ -507,8 +1296,18 @@ class TemplateDb private constructor(
          * `out/extract` layout: files named `Data_INI_*.ini`). The Default
          * object file is applied first, then the Object family in file-name
          * order, mirroring the base-then-faction layering of the archives.
+         *
+         * Slice 21: when [patch] (the Community Patch layer) is present it
+         * applies OVER the retail documents — button documents append
+         * after the retail ones (last definition wins by name), Object
+         * blocks are composed over the retail ones with engine
+         * semantics ([mergeObjectBlocks]: the patch's object files are
+         * partial overrides), command-set documents merge over the
+         * retail set document, and each single-document role takes the
+         * patch's document when the layer carries one with content.
+         * A null [patch] reproduces the retail load bit-for-bit.
          */
-        fun load(extractDir: File): TemplateDb {
+        fun load(extractDir: File, patch: IniPatchLayer? = null): TemplateDb {
             fun parseFile(f: File): IniDocument = IniParser.parse(f.readBytes())
             val files = extractDir.listFiles { f -> f.isFile }?.sortedBy { it.name } ?: emptyList()
             fun pick(pred: (String) -> Boolean): File? = files.firstOrNull { pred(it.name) }
@@ -529,14 +1328,48 @@ class TemplateDb private constructor(
             pick { it.equals("Data_INI_CommandButton.ini", ignoreCase = true) }
                 ?.let { buttonDocs += parseFile(it) }
 
+            val baseCommandSetDoc =
+                pick { it.equals("Data_INI_CommandSet.ini", ignoreCase = true) }?.let { parseFile(it) }
+
+            if (patch != null) {
+                buttonDocs += patch.commandButtonDocs
+            }
+            // Slice 21: with a patch layer present, Object blocks are
+            // composed with engine semantics ([mergeObjectBlocks]) —
+            // the patch's files are partial overrides (some carry only
+            // Draw modules), so wholesale replacement would hollow out
+            // every partially-redefined template. Without a patch the
+            // documents pass through exactly as before.
+            val finalObjectDocs: List<IniDocument> = if (patch == null) {
+                objectDocs
+            } else {
+                val allBlocks = (objectDocs + patch.objectDocs).flatMap { it.blocks }
+                listOf(IniDocument(mergeObjectBlocks(allBlocks), emptyMap()))
+            }
+            val commandSetDoc = when {
+                patch == null || patch.commandSetDocs.isEmpty() -> baseCommandSetDoc
+                baseCommandSetDoc == null -> IniPatchLayer.merged(patch.commandSetDocs)
+                else -> IniPatchLayer.merged(listOf(baseCommandSetDoc) + patch.commandSetDocs)
+            }
+
             return fromDocuments(
-                objectDocs = objectDocs,
-                weaponDoc = pick { it.equals("Data_INI_Weapon.ini", ignoreCase = true) }?.let { parseFile(it) },
-                armorDoc = pick { it.equals("Data_INI_Armor.ini", ignoreCase = true) }?.let { parseFile(it) },
-                locomotorDoc = pick { it.equals("Data_INI_Locomotor.ini", ignoreCase = true) }?.let { parseFile(it) },
-                gameDataDoc = pick { it.equals("Data_INI_GameData.ini", ignoreCase = true) }?.let { parseFile(it) },
-                commandSetDoc = pick { it.equals("Data_INI_CommandSet.ini", ignoreCase = true) }?.let { parseFile(it) },
-                commandButtonDocs = buttonDocs
+                objectDocs = finalObjectDocs,
+                weaponDoc = patch?.weaponDoc
+                    ?: pick { it.equals("Data_INI_Weapon.ini", ignoreCase = true) }?.let { parseFile(it) },
+                armorDoc = patch?.armorDoc
+                    ?: pick { it.equals("Data_INI_Armor.ini", ignoreCase = true) }?.let { parseFile(it) },
+                locomotorDoc = patch?.locomotorDoc
+                    ?: pick { it.equals("Data_INI_Locomotor.ini", ignoreCase = true) }?.let { parseFile(it) },
+                gameDataDoc = patch?.gameDataDoc
+                    ?: pick { it.equals("Data_INI_GameData.ini", ignoreCase = true) }?.let { parseFile(it) },
+                commandSetDoc = commandSetDoc,
+                commandButtonDocs = buttonDocs,
+                specialPowerDoc = patch?.specialPowerDoc
+                    ?: pick { it.equals("Data_INI_SpecialPower.ini", ignoreCase = true) }?.let { parseFile(it) },
+                objectCreationListDoc = patch?.objectCreationListDoc
+                    ?: pick { it.equals("Data_INI_ObjectCreationList.ini", ignoreCase = true) }?.let { parseFile(it) },
+                upgradeDoc = patch?.upgradeDoc
+                    ?: pick { it.equals("Data_INI_Upgrade.ini", ignoreCase = true) }?.let { parseFile(it) }
             )
         }
 
