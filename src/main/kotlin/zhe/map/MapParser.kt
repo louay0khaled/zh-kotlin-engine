@@ -147,6 +147,30 @@ class ZhMap private constructor(
     /** Placed editor waypoints (name + world position + properties). */
     val waypoints: List<MapObject> get() = objects.filter { it.isWaypoint }
 
+    /**
+     * Player start positions by player number (slice 18 census): the
+     * waypoint objects whose waypointName matches the retail pattern
+     * `Player_N_Start` EXACTLY (250 such waypoints exist in the whole
+     * MapsZH corpus — the census in README §slice 18). Values are
+     * (x, y) in world milli-units, the waypoint's own position.
+     *
+     * The pre-slice-18 rule ("name contains Start, digits = number")
+     * invented starts on 25 campaign/challenge maps out of cinematic
+     * waypoints ("BG1 Attack Waypath Start Point" and kin); on every
+     * skirmish map — and on both digest-gate maps (Tournament Tundra,
+     * Dust Devil) — the strict and loose rules agree position for
+     * position, which is what makes tightening the rule gate-safe.
+     */
+    val playerStartPositions: Map<Int, Pair<Long, Long>> = run {
+        val out = sortedMapOf<Int, Pair<Long, Long>>()
+        for (o in waypoints) {
+            val wname = o.property("waypointName") as? String ?: continue
+            val m = PLAYER_START_NAME.matchEntire(wname) ?: continue
+            out[m.groupValues[1].toInt()] = (o.x * 1000).toLong() to (o.y * 1000).toLong()
+        }
+        out
+    }
+
     fun section(name: String): MapSection? = sections.firstOrNull { it.name == name }
 
     fun sectionBytes(name: String): ByteArray? = section(name)?.let {
@@ -154,6 +178,9 @@ class ZhMap private constructor(
     }
 
     companion object {
+
+        /** The retail player-start waypoint naming pattern (slice 18 census; see [playerStartPositions]). */
+        private val PLAYER_START_NAME = Regex("^Player_(\\d+)_Start$")
 
         fun parse(raw: ByteArray): ZhMap {
             val stream = unwrap(raw)
