@@ -11,6 +11,7 @@ import zhe.sim.SimWorld
 import zhe.sim.Simulation
 import zhe.sim.SkirmishAi
 import zhe.sim.TICKS_PER_SECOND
+import zhe.sim.IniPatchLayer
 import zhe.sim.TemplateDb
 import java.io.File
 import kotlin.system.exitProcess
@@ -496,7 +497,13 @@ fun main(args: Array<String>) {
     val bigPath = args[1]
 
     println("== TEMPLATE DB (real INI extract set: ${extractDir.path}) ==")
-    val db = TemplateDb.load(extractDir)
+    // Slice 21: optional Community Patch layer (3rd arg = patch .big).
+    val patchLayer = args.getOrNull(2)?.let { p ->
+        IniPatchLayer.fromArchive(BigArchive.parse(File(p).readBytes())).also {
+            println("== COMMUNITY PATCH LAYER: active — ${it.totalIniEntries} INI entries, ${it.consumedIniEntries} consumed by the sim roles ==")
+        }
+    }
+    val db = TemplateDb.load(extractDir, patchLayer)
     db.notes.forEach { println("  $it") }
     println("  weapons=${db.weapons.size} armors=${db.armors.size} locomotors=${db.locomotors.size}")
     println("  GameData DefaultStartingCash = ${db.defaultStartingCash}")
