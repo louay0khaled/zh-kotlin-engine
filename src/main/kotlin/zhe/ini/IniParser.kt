@@ -73,6 +73,16 @@ class IniDocument(
  *         body) or by an `End` aligned with the header itself (empty body).
  *         An `End` indented deeper than the line belongs to the enclosing
  *         block, so the line is that block's last field, never a header.
+ *         Two line shapes are excluded from the test up front: a bare
+ *         numeric key is a slot entry (`1 = Button` in a command set),
+ *         never a header; and an unknown `key = value` line outside a
+ *         Draw module is always a field (the condition-state family
+ *         inside Draw modules is the one genuine '=' sub-header).
+ *         Flush-left files — the Community Patch writes most files
+ *         with no indentation — otherwise collapse: their last field
+ *         before an `End` sits at the End's own indent and reads as
+ *         an empty-bodied header, swallowing every following block
+ *         into the first one.
  *    The tables live in [IniVocabulary], generated from the retail FieldParse
  *    extraction; a name whose retail parser is unknown joins neither set, so
  *    extraction gaps can never veto a genuine header.
@@ -216,6 +226,26 @@ object IniParser {
         // whose `End` then closes the enclosing block early.
         if (key in ctx.fields) return false
         if (key in IniVocabulary.globalScalarOnly) return false
+        // A line whose key is a bare number is a slot entry (`1 = Button`
+        // in a command set), never a block header — no block kind in this
+        // dialect is numeric.
+        if (key.isNotEmpty() && key.all { it.isDigit() }) return false
+        // An unknown `key = value` line outside a Draw module is a field,
+        // never a header. The only '=' sub-headers in this dialect are
+        // the condition-state family inside Draw modules (module
+        // assignments and vocabulary-listed sub-blocks were handled
+        // above), and retail parses rely on the structural path for
+        // exactly those (`ConditionState = DAMAGED` is not in the
+        // vocabulary for every draw class). Everywhere else the
+        // structural test misfires on flush-left files — the Community
+        // Patch writes most files unindented, so the last field before
+        // `End` sits at the End's own indent, reads as an empty-bodied
+        // header, opens a phantom block, and swallows the file's
+        // following blocks into the still-open one (its SpecialPower.ini
+        // parsed 69 of 79 blocks; its CommandSet files, 1 set of 28).
+        if (line.text.contains('=') && !enclosing.kind.equals("draw", ignoreCase = true)) {
+            return false
+        }
         return opensStructurally(line, next)
     }
 
