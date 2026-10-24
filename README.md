@@ -1698,6 +1698,1254 @@ metadata), though the duplicate second pass is gone there too.
 TemplateDb and the GameSession build are deliberately not cached:
 they are simulation inputs, rebuilt from source data every launch.
 
+## Stage 4 — instanced unit rendering (slice 14)
+
+The owner's device verdict on the slice-12 build (2026-10-24):
+"it worked, with lots of lag and heaviness in play." Slice 12's own
+limits section named the cause and the fix: dynamic triangles were
+rebuilt per snapshot and re-uploaded per frame, and "per-template
+GPU VBOs with a matrix uniform are the known next optimization".
+This slice is that optimization, closed out.
+
+**What the old path cost (code-verified)**: on every sim snapshot
+(30/s) the GL thread ran `transformTris` over EVERY dynamic
+triangle of every unit — fresh `RenderTri` objects, transformed
+points and normals — and on every display frame (60/s)
+`drawDynamic` re-interleaved the whole soup and `glBufferData`-
+uploaded it again, including frames where the snapshot had not
+changed (the activity's snapshot cache saved the CPU rebuild on
+those frames; nothing saved the upload).
+
+**The new path** splits per-frame data from geometry, along a pure
+planner contract (`zhe.render3d.InstanceBatching`):
+
+- `InstanceBatchPlanner` (JVM, no GL) turns unit poses (template
+  key + world position + facing + optional house tint) into
+  per-template `InstanceBatch`es of model matrices —
+  `translation * rotationZ`, the slice-12 composition. A plan
+  carries NO geometry; it only names the geometry it needs, and
+  `newGeometryKeys(plan, alreadyUploaded)` is the upload decision:
+  when only positions move, it is empty — proven by tests.
+- The GL layer (`ZhGlView`) obeys that contract literally: a
+  template's model-space geometry uploads ONCE per key into static
+  VBOs (split by texture, ES 3.0 instanced draws, per-instance
+  mat4 + tint attributes), and each frame streams only the packed
+  instance data — **19 floats = 76 bytes per unit** — into the
+  batch's instance VBO. A side benefit of never transforming the
+  geometry: the per-mesh house tint baked into its vertex colors
+  survives (the old `transformTris` silently dropped
+  `RenderTri.tint`, so unit house-color surfaces rendered untinted;
+  a per-instance tint multiplier is also plumbed through the
+  shader for when the sim exposes per-player colors — today poses
+  carry the white identity, as the snapshot has no colors).
+- Health bars + selection discs — the only triangles still built
+  per snapshot — go through ONE small dynamic buffer (the legacy
+  dynamic VBO): 4 tris per bar, 12 per disc, nothing else.
+- The static board was verified in code to already upload exactly
+  once per packet (batches keyed on packet identity, drawn from
+  resident VBOs thereafter); the one defect found — replaced
+  packets' batches were never deleted — is fixed.
+- Frame counters (`zhe.render3d.FrameStats`, fed by the renderer):
+  FPS (sliding window), triangles drawn, draw calls, upload
+  calls/bytes per frame, shown as a small third line in the game
+  HUD — the numbers future builds are compared by on his phone.
+
+**Bytes per frame, before/after** (vertex stride 44 B; scenario =
+a typical mid-match from the slice-12 scripted game: ~40
+player-owned entities alive, ~500 render tris average per model —
+measured anchors: Crusader 332 render tris, another vehicle 333,
+structures larger — ≈ 20,000 dynamic tris):
+
+| | slice 12 | slice 14 |
+|---|---|---|
+| CPU per snapshot (30/s) | 20,000 tri transforms | 40 matrix compositions (+ ≤640 overlay tris) |
+| unit upload / display frame | 20,000 × 132 B = **2.64 MB** (~158 MB/s at 60 fps) | 40 × 76 B = **3.0 KB** |
+| overlay upload / frame | (in the same soup) | ~5 KB typical (≤ ~84 KB if every unit is damaged + selected) |
+| unit geometry upload | every frame (above) | **0 B/frame** — ~2.6 MB once per match, per template on first sight |
+| static scene upload | 364,714 tris = 48.1 MB once per packet | unchanged: once per packet, 0 B/frame |
+
+Per-frame upload drops by ~99.7% in the typical case; draw-call
+counts are roughly unchanged (the win is bytes + CPU, not calls).
+
+**Proof**: tests **1076/1076** (46 new: planner grouping/order,
+matrix composition against `Mat4` semantics, tint passthrough,
+the position-only-change ⇒ zero-new-geometry property, the packed
+19-float column-major layout, frame-stats accumulation + FPS
+window math); the slice-4 match digest (`4c1560ff…`) and the
+scripted-match digest (`b9ca283d…`) are unchanged; the Android
+sources compile against android-34 with the new renderer paths.
+
+**Honest limits**: the actual FPS on the owner's phone cannot be
+measured from here — that is what the HUD counters are for, and
+his before/after reading of them is the verdict that counts. A
+template's geometry still loads lazily on first sight (one
+possible hitch the first time a new unit type appears mid-match —
+the slice-12 lazy load, now paid once per match instead of per
+frame). Bars/discs remain CPU-built quads (bounded and tiny).
+The viewer's animated Radar Van still uses the legacy per-frame
+path (a ~330-tri model on a viewer screen — not the bottleneck).
+Units still render in bind pose; the instance stream is where an
+Animator slice will later hang posed roots / per-part batches
+without changing the planner contract.
+
+## Stage 4 — visual correctness: alpha, blending, terrain seams (slice 15)
+
+The owner's first full on-device match (2026-10-24, victory at
+5:01) came with three visual defects in his screenshots: the
+Chinook's rotor blades rendered as SOLID BLACK fans, parts of the
+snow-pine canopies rendered as flat grey cards, the dozer's exhaust/
+headlight glow cones rendered as opaque pale wedges — and the
+terrain read blurry and stretched on slopes, with diamond seams.
+This slice is the root-cause fix for all of them; per house rules
+the census came before any code.
+
+**The census (probe `probe-src/AlphaCensusProbe.kt`, output
+`out/alpha-census.txt`)**: over the layered archives the game
+actually loads — 6,772 DDS/TGA textures, 0 decode failures; 2,869
+(42%) carry some alpha < 255, 2,278 have fully transparent texels.
+The W3D corpus (8,889 files, 70,557 meshes) carries its material
+state in the SHADERS chunk: every mesh has exactly one 16-byte
+shader struct per material, and the family counts are decisive —
+≈45.7k opaque, **20,121 alpha-test cutout** (1,0,test on), 5,508
+pure additive (1,1), 3,772 in the (SRC_COLOR, ONE_MINUS_SRC_ALPHA)
+translucent family, 2,517 alpha-tested blends. Vertex-material
+INFO payloads are a uniform 32 bytes across all 80,011 materials —
+this corpus has NO per-material opacity field; the shader chunk is
+the whole story. The three screenshot defects, pinned to the byte:
+
+- **Chinook rotors**: meshes PROPS01/PROPS02 sample texture
+  **AVComanche_p** — a soft rotor disc whose alpha is 72.4% ZERO,
+  25.0% partial, 2.6% full — with shader (src=SRC_COLOR,
+  dst=ONE_MINUS_SRC_ALPHA, depth-write OFF). The RGB stored under
+  its transparent texels is exactly (0,0,0) (measured mean), so any
+  opaque draw paints the disc's empty area pure black.
+- **Snow pines**: every canopy mesh is authored (1,0) with the
+  ALPHA-TEST flag on, over textures that are 24–61% transparent
+  texels (PTPine01_s…PTPine04) — cutout cards, drawn opaque since
+  slice 6.
+- **Dozer glow**: mesh HEADLIGHT01 of AVCONSTDOZ samples
+  Lightbeam.tga (alpha: 352 zero / 7,840 partial / 0 full — never
+  opaque anywhere) with the same (2,5) translucent shader as the
+  rotors; drawn opaque it is the pale solid wedge in the shots.
+
+**Root cause**: the texture decoders always preserved alpha, but
+the render pipeline dropped it at three successive joints —
+`RenderTexture.sample()` forced alpha to 0xFF, the extractor never
+read the SHADERS / SHADER_IDS chunks (so `RenderTri` carried no
+material state at all), and neither renderer implemented alpha
+testing or blending (the GL fragment shader output alpha 1.0 and
+GL_BLEND was never enabled).
+
+**The fix** carries the authored state verbatim, minimally:
+
+- `W3dGeometryExtractor` decodes SHADERS (16-byte structs; the
+  field layout was validated corpus-wide: DepthCompare ≡ 3,
+  AlphaTest/Texturing ∈ {0,1} everywhere) and resolves pass-0
+  SHADER_IDS to a per-triangle index — a single id is uniform, a
+  per-vertex array resolves by each triangle's first vertex (the
+  only approximation; 1,304 of 70,557 meshes name > 1 shader in
+  pass 0), a per-triangle array is direct, anything else falls
+  back to its first entry. Meshes without the chunks classify
+  OPAQUE, so every pre-slice-15 fixture behaves unchanged.
+- `RenderTri.blend` (new `zhe.render3d.BlendSpec`: the two factor
+  codes + alpha-test flag + depth-write flag, value semantics for
+  batch grouping) is set by `buildModelRenderData` and carried by
+  `transformTris` — which also stops dropping `tint` on the static
+  scene path, the slice-12 wart slice 14 noted for units.
+- `RenderTexture.sample()` returns the real bilinear alpha;
+  `tintMultiply` preserves it.
+- Both renderers implement the SAME two passes: pass 1 = factors
+  (ONE, ZERO) — opaque + alpha-tested, discarding texels below
+  alpha 0.5 (the retail fixed-function cutout convention) before
+  any depth write; pass 2 = everything else, sorted
+  back-to-front (software) / drawn after all opaque groups (GL),
+  depth-tested, depth written only when the authored shader says
+  so, composited with the EXACT factor equation
+  (`zhe.render3d.blendPixel`; W3D factor codes map 1:1 onto the GL
+  enums of the same names, so software proofs and the device path
+  agree by construction). GL batches (static, dynamic, instanced)
+  are keyed by (texture, BlendSpec) with per-group
+  glBlendFunc/glDepthMask state and a uAlphaCutoff discard in the
+  shared fragment shader, which now outputs the texel's real alpha.
+- `SceneCache` FORMAT_VERSION 1 → 2: blend state is serialized
+  per triangle and covered by the content hash (a v1 entry is
+  rejected and rebuilt, which also flushes pre-gutter terrain UVs).
+
+**Proof** (`probe-src/AlphaFixProof.kt`; `out/alpha-before-*.png`
+vs `out/alpha-after-*.png`, software renderer, real data, visually
+inspected): the Chinook's rotors go from solid black slabs to a
+translucent grey fan with visible blade streaks (props-only scene:
+near-black painted pixels 19,468 → 11,986; the remainder is the
+disc's genuinely dark blade streaks over the dark backdrop); the
+pine cluster's solid white cards become see-through snowy branch
+silhouettes (frame coverage 50.1% → 44.6% — the discarded card
+area now shows what is behind); the dozer's wedges become a soft
+fading light cone. Tests: **1119/1119** (43 new in
+`MaterialsTests.kt`: synthetic-W3D shader classification incl. the
+per-vertex-id rule, hand-computed blend equations, sample-alpha,
+renderer pass behaviour incl. blend occlusion by opaque depth,
+SceneCache blend round-trip, gutter UV math, and real-data
+classification of the three screenshot models). Sim digests
+unchanged (`4c1560ff…`, `b9ca283d…`); Android sources compile
+clean against android-34.
+
+**Terrain**, the three briefed routes, three verdicts:
+
+- **Anisotropic filtering — ADOPTED** (GL): `ZhGlView` probes
+  GL_EXT_texture_filter_anisotropic once per context and applies
+  up to 8× in `uploadTexture` when present. This is the grazing-
+  angle smear fix; it is device-only (the software renderer has no
+  mip chain), so its effect is the owner's to judge on his phone.
+- **Atlas gutter — ADOPTED**: `TerrainBaker.bake(gutter = 1)` insets
+  each cell's 4×4 texels in a 6×6 stride ringed by its own
+  replicated edge texels, and `buildTriangles` addresses the inner
+  rect. On the fixed steep-Tundra proof, mean luma gradient rises
+  14.15 → 15.54 (+9.8%, less cross-border bleed softening) and
+  147k of 433k pixels change. Cost, stated plainly: the atlas grows
+  1640² → 2460² (10.7 MB → 24.2 MB in RAM and on the GPU, and the
+  scene-cache file grows with it). The remaining border visibility
+  at minified ranges is mip behaviour, which the gutter makes
+  converge to each cell's own colors at every level.
+- **Steep-slope dominant-axis reprojection — REJECTED on
+  evidence**: implemented as an opt-in bake variant (cells with
+  gradient > 1.0 re-sampled with height as the along-slope axis;
+  1,516 of 168,100 Tundra cells qualify). At the map's steepest
+  cliff (the proof's fixed target) the zoomed cliff crop is
+  byte-identical with and without it: that face's texture is a
+  low-frequency gradient, so re-aiming the sampling changes
+  nothing visible — the stretch the eye catches there is the
+  4-texel-per-cell bake resolution and the smooth geometry, not
+  the UV direction. The variant was removed rather than shipped
+  dormant; retail's actual cliff answer (the cliff records'
+  custom UVs) remains the open item in Honest gaps below.
+
+**Honest limits**: alpha-tested foliage still hardens at distance
+(mip alpha shrink — retail had the same property; alpha-to-coverage
+is the modern answer and a later slice's option). Per-vertex shader
+disagreement inside one triangle resolves to its first vertex
+(bounded above: the 1.8% of meshes with > 1 pass-0 shader). The
+(SRC_COLOR, ONE_MINUS_SRC_ALPHA) family is composited with its
+authored factors verbatim — the same equation the original D3D
+renderer ran — rather than reinterpreted as a "nicer" translucency.
+Whether the device now LOOKS right is, as ever, the owner's verdict
+on the next build; the software proofs above are the evidence this
+slice can produce from here.
+
+## Stage 4 — live unit animation (slice 16)
+
+Units rendered in bind pose through slices 12–15 although the
+slice-8 Animator worked in the viewer. This slice wires motion
+into gameplay — but the design was measured before it was written,
+and the measurement overturned the obvious assumption (state-named
+authored clips per vehicle):
+
+**The census.** Of the 245 production-graph templates (+2
+haulers), 240 resolve to a model and only **60 carry an animation
+for their own hierarchy — every one a SINGLE mechanism clip
+embedded in the model file itself, named after the hierarchy**. A
+header scan of all **8,889** W3D files in the merged corpus proves
+the headline ground vehicles (AVLeopard, AVHummer, AVTomahawk,
+AVPaladin, AVLaserTnk, UVLiteTank, UVMarauder, NVBtMstr, NVDragon,
+UVTechTrck, UVRockBug, UVScudLchr, UVToxinTrk, NVBanshee,
+AVAmbulance, AVThundrBlt) have **no animation chunk anywhere**:
+retail moves them procedurally (turret traverse/elevation, wheel
+rotation, tread scroll). Infantry are *_SKN skin files whose clips
+are the 21 compressed files of slice 8; vertex skinning is still
+not implemented, so infantry stay in bind pose (limit, below). The
+slice therefore implements exactly the three motion sources the
+data supports — mechanism clips, turret aiming, and nothing else.
+
+**Snapshot state (read-only).** `GameSession.EntityView` gains
+`moving`, `speedMilliPerTick` (position delta between snapshots),
+`lastFiredTick` (a cursor over the kernel's append-only event log —
+each `SimEvent.Fire` folded in exactly once), and the current
+target's position (from the kernel's `targetId`). All of it is
+presentation derivation in `snapshot()`; the simulation is never
+touched, and both digest gates reproduce exactly
+(`4c1560ff…`, `b9ca283d…`).
+
+**The rig** (`zhe.render3d.UnitRig`, built once per template).
+Yaw joints are pivots named `TURRET` / `TURRETnn` / `TURRETUPnn` /
+`DUM_TURRET` whose subtree carries a weapon pivot (BARREL/MUZZLE/
+WEAPON/MISSILE/MISSLERACK/FIREPOINT prefixes) or a mesh; pitch
+joints are their `TURRETEL*` descendants above a weapon pivot.
+Meshes partition by nearest articulated ancestor into parts
+(body + one per joint/clip pivot). Measured rigs: Crusader 2 parts
+(body + TURRET), Humvee 3 (both TURRET and its TURRETUP01 upgrade
+assembly aim), Scorpion 6 (two full turret assemblies + their
+TURRETELs), QuadCannon 8, Gattling 4 (turret + pitch + barrel).
+One measured negative: the Technical's `DUM_TURRET` is a hollow
+dummy — no children, no meshes (its gun is modeled inside the
+CHASSIS mesh) — so it correctly does not articulate; rotating it
+would move zero vertices.
+
+**Clip classification, from the keys themselves.** The slice-8
+sampler interpolates the wrap segment, so a spin need not end
+where it started; a channel is a seamless cycle when its end gap
+is small relative to its densely-sampled path
+(`gap ≤ max(eps, 25% of path)`; eps 0.10 rad / 0.25 units). Cycles
+on BARREL* pivots are `FIRE_SPIN` (phase advances only while the
+unit fired within 45 ticks); other cycles are `AMBIENT` (loop on
+the match clock); non-cycles are `UNTRIGGERED` (held at bind —
+their triggers are not modeled). Verdicts on the real clips:
+Chinook + Comanche rotors AMBIENT, Overlord + QuadCannon radar
+dishes AMBIENT, Sentry sweep AMBIENT, Gattling barrel FIRE_SPIN,
+Nuke Cannon deployment (29 channels, arms/toes/barrel travel
+one-way) UNTRIGGERED. An UNTRIGGERED clip's pivots do not
+partition the model (the Nuke rig is 3 parts, not 27
+identity-delta parts).
+
+**Aiming math** (`UnitPoseComposer`). The desired world rotation
+of a joint is `R_aim × R_bind`; composing the local delta as
+`conj(W) × R_axis × W` with `W` the joint's bind world rotation
+produces exactly that for any bind the data carries — most turret
+binds are identity, but the Dragon Tank's turret bind is a −90° X
+rotation and the Gattling's a 180° Z rotation (both measured), and
+a naive local-axis rotation would be wrong for both. Nested pitch
+joints compose under a yawed parent with no special cases. The
+game eases yaw/pitch toward the snapshot target at presentation
+rates (2.6 / 1.6 rad/s), pitch clamped to [−0.2, 1.1] rad; with no
+live target the turret holds its last aim.
+
+**Rendering cost.** Part geometry is the part's meshes in ordinary
+bind model space (slice 14's space); per frame the composer emits
+one delta matrix (`posedWorld × inverse(bindWorld)`) per part and
+the planner streams it as one more 19-float instance — zero
+vertex work, zero geometry re-uploads (the planner test proves a
+position/state-only change demands no new geometry keys). Measured
+accounting for a 40-unit mixed force (20 Crusaders ×2 parts,
+10 Humvees ×3, 10 Comanches ×3 = 100 instances): **7,600 B/frame**
+of instance data vs slice 14's 3,040 B for 40 plain units; the
+~5 KB overlay is unchanged. While rigged units are on the field
+the game rebuilds its plan at the authored 30 Hz between
+snapshots so clips and easing stay smooth. Proof
+(`probe-src/AnimProof16.kt`, strips in `out/`): the Crusader's
+muzzle world yaw measures **0.00 / 45.00 / 90.00 / 135.00°** for
+inputs 0/45/90/135° (`anim16-crusader-turret-strip.png`, visually
+inspected: the full turret rides the hull ring at every angle);
+the Comanche's PROPELLER01 world angle measures
+**0 / −90 / −180 / +90°** at clip frames 0/5/10/15 — a steady
+−18°/frame (`anim16-comanche-rotor-strip.png`).
+
+**The slice's own catch, recorded honestly.** The first proof
+build transformed part geometry into pivot-local space AND
+applied the delta matrix — a double bind-inverse that displaced
+parts (the Comanche's tail-rotor centroid measured
+(−11.97, 0, 23.24) against its true (−21.96, 0, 3.40), and the
+first strip showed a floating part). Caught by measuring, not by
+eye; fixed by keeping part geometry in bind model space, and
+pinned by a vertex-for-vertex end-to-end test
+(delta × bind placement == `placedMeshes(posed)`, with a rotated
+bind + aim + clip composing at once). Tests: **1252/1252** (133
+new in `UnitAnimationTests.kt`: rig detection/partition,
+classification, composer aim incl. under a rotated bind, clip
+agreement with the Animator, the end-to-end placement contract,
+planner part instances, snapshot animation state). Android
+sources compile clean against android-34. Sim digests unchanged.
+
+**Honest limits**: infantry remain in bind pose (vertex skinning
+unimplemented — their models are skin files, addressable only by
+that route). Wheels/treads are deferred deliberately: TIREnn
+pivots are a real convention on 30+ models, but the correct spin
+sign/axis per model cannot be verified from the data at hand, and
+tread scroll needs a shader UV channel the instanced program does
+not have. The construction dozer's dig clip IS a seamless cycle,
+so the classifier calls it AMBIENT — if a dozer ever renders it
+would loop the dig; retail gates it on the construction state,
+which the kernel does not model until slice 17, and dozers do not
+occur in matches today. A FIRE_SPIN barrel holds its phase when
+the firing window lapses rather than decaying to a stop. Turret
+rates are presentation constants — the INI's per-module traverse
+rates are not part of the loaded template data. Extracted models
+are now retained per template for the match bundle's lifetime
+(the composer reads the hierarchy every frame); the archives
+behind them stay streamed.
+
+## Stage 4 — construction and power (slice 17)
+
+The largest gameplay slice so far: builders raise structures and
+the power economy bites. As always, the census came first — every
+number below is read from the parsed INI corpus (raw greps of
+`out/extract/Data_INI_*.ini`, a throwaway census probe, and the REA
+field table), not remembered from the retail game.
+
+**The census.** Build fields are `BuildCost` / `BuildTime`
+(seconds) on every Object. Measured samples: AmericaCommandCenter
+$2000/45s, AmericaPowerPlant $800/10s, AmericaBarracks $600/10s,
+AmericaWarFactory $2000/15s, AmericaSupplyCenter $2000/10s,
+AmericaPatriotBattery $1000/25s; ChinaPowerPlant $1000/10s,
+ChinaWarFactory $2000/15s; GLA structures in the same ranges.
+**Energy is a signed per-Object field**, `EnergyProduction` (REA
+field table: parseInt, Object offset 520; `EnergyBonus` at 524 is
+the upgrade-time bonus): positive produces, negative consumes.
+Across 1,869 templates there are **exactly 9 producers, all power
+plants** (America 5, China 10, Lazr_America 8/EB 8,
+SupW_America 5/EB 15, Nuke_China 18/EB 9, …) and **71 consumers**
+(war factory −1, supply center −1, airfield −1, base defenses −3,
+strategy/propaganda centers −2, superweapon uplinks −10, supply
+drop zone −4). **All 22 GLA structures carry 0 — GLA has no power
+plant and no consumption; it is power-exempt by its own data.**
+GameData.ini carries the low-power constants verbatim:
+MinLowEnergyProductionSpeed 0.5, MaxLowEnergyProductionSpeed 0.8,
+LowEnergyPenaltyModifier 1.0, BuildSpeed 1.0,
+MinDistFromEdgeOfMapForBuild 30.0, AllowedHeightVariationForBuilding
+10.0, SupplyBuildBorder 20.0 (plus RefundPercent 50% — the SELL
+rule, see limits). SupplyBuildBorder's meaning is pinned by a
+second, independent data point: **every FS_SUPPLY_CENTER template
+in the corpus — 15 of 15, all factions and generals — declares
+KindOf CANNOT_BUILD_NEAR_SUPPLIES**; the placement rule below
+implements exactly that pairing (a flagged template keeps a
+SupplyBuildBorder footprint gap from every supply source). Builders: AmericaVehicleDozer / ChinaVehicleDozer
+($1000/5s, KindOf DOZER) and GLAInfantryWorker ($200/3s, DOZER +
+HARVESTER with its WorkerAIUpdate supply spec), each produced by
+its faction CommandCenter through the existing UNIT_BUILD chain.
+All three carry `RepairHealthPercentPerSecond = 2%` in their
+builder-AI module (DozerAIUpdate / WorkerAIUpdate) — repair is
+data-grounded. Build palettes resolve through CommandSets:
+CommandButtons with `Command = DOZER_CONSTRUCT` — **192 in
+CommandButton.ini**; America dozer 11 structures, China dozer 12,
+GLA worker 10, slot order preserved. Footprints: Geometry shapes
+are BOX (514 templates) / CYLINDER (47) / undeclared (45 props);
+radii are real (CommandCenter BOX 60×70, PowerPlant BOX 22×30).
+No key structure declares a PrerequisiteObject — palettes are
+ungated because the data says so.
+
+**Kernel design** (all integer, all deterministic; construction
+and power are opt-in capabilities in the slice-4 pattern, so the
+legacy scenarios never enable them and **both standing digests
+reproduce exactly** — `4c1560ff…` and `b9ca283d…`). Placement is
+validated by one kernel function the UI ghost and the AI both
+ask: structure + health required, the retail edge margin inside
+the playable area, footprint cells (circle of GeometryMajorRadius
+— the same rule the passability grid paints for structures)
+passable and in-bounds, height spread across the footprint ≤ the
+retail 10.0, no overlap with any alive entity, and the supply
+border above for flagged templates; rejections are readable
+strings ("too close to supplies" among them). A placed site starts at foundation health —
+the progress-cap rule is health cap(done) = maxHp × (done+1) /
+(total+1), reaching exactly maxHp at completion — and its
+footprint cells block with REASON_STRUCTURE until completion,
+death or cancellation. America/China builders travel to the site
+and must stay in range for the whole build; a GLA site is
+**initiated** by its worker's first tick in range and then
+completes on its own (keyed on the structure template's
+`side == "GLA"` — the worker is also GLA's hauler, so the
+supply-haul entry points refuse to steal an assigned builder).
+Cancel refunds the un-built fraction, cost × (total − done) /
+total (full refund before the builder arrives). A dead builder
+pauses the site; any free builder of the palette can be assigned
+to resume it. Repair is free at the builder template's measured
+2%/s of the target's max HP, integer-accumulated.
+
+**Power.** Each side's produced/used is summed over its
+**completed** structures only; lowPower is used > produced. Both
+documented retail effects are implemented in the kernel, not the
+UI: (a) production slows by the factor interpolated from the
+three GameData constants — min + (max − min) × produced/used,
+× penalty (5,000 at zero production, →8,000 near full coverage,
+10,000 when not low) — applied through a per-item integer
+accumulator, so a 150-tick item at factor 0.5 completes at
+exactly tick 300 while the legacy path stays bit-identical when
+powered or modeless; (b) armed statics with KindOf **POWERED**
+(the Patriot Battery and Gattling Cannon carry it; the REA enum
+table proves retail has DISABLED_UNDERPOWERED) hold fire while
+their owner is low. GLA reads 0/0 forever and is never low.
+
+**AI.** Builder mode is a separate registration
+(`SkirmishAi.registerBuilder`); the slice-4 registration path is
+untouched, which is what keeps its digest literal. The builder
+AI builds only what is missing from its deterministic order
+(power → supply → barracks → factory → defenses), scans
+candidate spots in Chebyshev rings of 40 units around its
+CommandCenter (first kernel-valid spot wins; a supply center
+instead takes the valid candidate nearest a supply source),
+recovers from stalls (a site whose builder stands idle out of
+range for 3 decision cycles is cancelled — the kernel refunds —
+and the spot blacklisted), reassigns orphaned sites, raises an
+extra power plant when low with none under construction, and
+re-produces a lost builder at the CommandCenter; elimination and
+winner checks iterate both registrations. Two robustness rules
+were earned by watching from-scratch matches stall, and are
+recorded here because they are policy, not data: while a
+structure is still missing its BuildCost is **held in reserve**
+(army/hauler production may not spend it — otherwise production
+drains the cash before an economy building like America's
+Airfield, its only Chinook source, is ever afforded, and the
+side deadlocks), and once no enemy structure stands, **every**
+combat unit joins the mop-up, re-tasked each decision (units
+still attack-moving onto a dead structure's position can mill
+around its crowded corpse point indefinitely — separation keeps
+them out of exact-arrival reach — while a lone remnant hauler
+survives forever). Supply placement prefers the valid spot
+nearest a source, subject to the supply border; when no source
+is left alive (real docks carry MaxHealth 1.0 and die), the
+first valid spot wins, so a supply center can always be rebuilt. Proofs: a synthetic
+AI-vs-AI match in the test suite that starts from CommandCenter +
+builder only and ends in a real elimination (digest ×2), and
+`probe-src/BuildProbe.kt` on the real Dust Devil map (290×290 —
+the smallest 2-player map with supply statics, by census; the
+full-catalog armies on Tundra's 410×410 were a wall-clock outlier)
+with the real data: **GLA wins at tick 36,798**, both build
+orders completed in full (America all six structures including
+the Airfield, GLA all four), 153 deaths, America powering its
+base from its own plants (peak 10 produced / 6 used — the second
+plant is the AI's low-power recovery rule firing) against GLA's
+0/0 —
+build-match digest
+`2beaad7e9ae54388295606f041ae5e2bbd316ea30131ebc61eaf3c061c2767f8`
+(×2 identical; BUILD PROBE section of build.sh). One honest
+observation from that match: GLA's foot-hauler economy vastly
+out-earned America's Chinook economy on this map (GLA cash peaked
+in the hundreds of thousands) — a real-data balance fact about
+routes and the measured haul rules, recorded, not tuned away.
+
+**Android.** The app enables the power model
+(`GameSession(..., powerEnabled = true)`); the probes keep it
+off. Selecting a dozer/worker shows its real palette with costs;
+tapping a structure arms placement mode — the ghost footprint
+quad follows taps, colored by the kernel's own verdict
+(`validateBuild`, reason shown in the panel), and "Place here"
+sends `orderBuild`. A site under construction renders risen by
+its progress: a Z-scale in the instance's model-space matrix
+(the model's ground origin is z = 0 — measured on the real
+ABPWRPLANT: bounds z 0.0..41.83), plus a cyan progress bar at its
+current height; tapping it offers cancellation. The HUD shows
+⚡produced/used with a blinking ⚠ LOW POWER. Rendering cost is
+unchanged per instance (19 floats / 76 B — the Z-scale rides the
+existing partMatrix slot): a fully built base adds only its
+structures' ordinary instances (≈ +76 B each) and the ghost is
+≤ 2 overlay triangles, against slice 16's 7,600 B/frame for the
+40-unit mixed force. Visual proof:
+`out/build17-progress-strip.png` — the real AmericaPowerPlant at
+25% / 50% / 100% Z-scale through the software renderer (visually
+inspected: the slab stays grounded while the hall and chimney
+rise). Tests: **1366/1366** (114 new in `ConstructionTests.kt`:
+template parsing of the new fields, placement validation incl.
+the sim's defensive grid copy, lifecycle, GLA self-build, cancel
+refund exactness, builder-death resume, power accounting and
+factor exactness, both low-power effects, repair rate, the
+from-scratch AI match, the GameSession API). Android sources
+compile clean against android-34. Sim digests unchanged.
+
+**Honest limits.** EnergyBonus is parsed and stored but not
+applied — it is the upgrade-time bonus and upgrades are
+slice 20. RefundPercent (50%) is retail's SELL rule, not
+the cancel rule; the cancel refund uses the un-built fraction
+instead, documented above. There is no scaffolding or
+construction-state art (retail swaps condition-state models; the
+Z-scale rise + progress bar is this engine's presentation), and
+structure facing is fixed (retail's dozer-construct facing is
+not in the loaded data). In the Android match the GameSession AI
+keeps its pre-built base — construction there is human-driven;
+the builder AI plays only its from-scratch scenario. Site health
+grows into the progress cap, so damage taken mid-build is
+gradually built over up to the cap. The dozer's dig clip remains
+classified AMBIENT by the slice-16 classifier — dozers now occur
+in matches, so a rendered dozer may loop its dig cycle; gating
+clips on construction state is future presentation work.
+
+## Stage 4 — faction and map choice (slice 18)
+
+The match setup slice: a skirmish no longer has to be
+Tournament Tundra, America-vs-GLA, pre-built. As always the
+census came first, and it corrected the engine's own prior
+assumption about player starts.
+
+**Player starts.** Starts are `*Waypoints/Waypoint` objects
+whose `waypointName` matches `Player_N_Start` exactly (and
+whose `uniqueID` repeats the same name) — proven on full
+property dumps of Tournament Tundra (4 starts) and Dust
+Devil (2 starts). Corpus-wide there are **250 such
+waypoints**. The pre-slice-18 rule ("name contains Start,
+digits = number") invented starts on **25 campaign/challenge
+maps** from cinematic waypoints ("BG1 Attack Waypath Start
+Point", MD_USA03's 101–105/201–204 waypoints); on every
+skirmish map — and on both digest-gate maps (Tundra, Dust
+Devil) — the strict and loose rules agree position for
+position, which is what makes tightening the rule gate-safe.
+`ZhMap.playerStartPositions` implements the strict regex;
+`SimWorld.playerStarts` delegates to it.
+
+**The map census.** `zhe.map.MapCensus` parses every `.map`
+entry of MapsZH.big through the real parser (failures listed,
+never dropped) and records entry name, display name (entry
+basename minus ".map" — WorldInfo mapName is a localization
+key like "MAP:AlpineAssault" or null/empty, so it cannot be
+the display name), start count and numbers, side count, and
+`isSkirmish` (≥ 2 strict starts). Result: **62 skirmish maps
+of 116** under the strict rule (the loose rule's 82 counted
+20 mission/challenge maps). The 22 two-start maps: Alpine
+Assault, BarrenBadlands, Bitter Winter, Bombardment Beach,
+Desert Fury, Dust Devil, Final Crusade, Flash Fire,
+ForgottenForestZH, Heartland Shield, Killing Fields,
+Leipzig Lowlands, NorthAmerica, Sand Serpent, Seaside
+Mutiny, Silent River, TheFrontline, Tournament Desert,
+Tournament Plains, Wasteland Warlords, Winding River,
+Winter Wolf. The census is a regenerable artifact, not a
+hand-written table: `probe-src/SkirmishProbe.kt` regenerates
+`out/map-census.tsv` from the real archives on every run
+(TSV round trip asserted exact), and the Android setup
+screen builds the same census from the device's own
+MapsZH.big (see below). Skirmish-map SidesLists carry 14
+sides (empty + PlyrCivilian + SkirmishAmerica/China/GLA + 9
+sub-general sides).
+
+**Faction kits.** `zhe.game.Factions` holds the three retail
+kits, each validated against the real TemplateDb (command
+center exists and produces the builder through UNIT_BUILD;
+every build-order entry exists, is a structure, and sits in
+the builder's real DOZER_CONSTRUCT palette). DefaultStartingCash
+is 10000 (GameData, measured in slice 17). America: CC
+AmericaCommandCenter ($2000, products [AmericaVehicleDozer]),
+builder AmericaVehicleDozer ($1000), palette 11, order
+[PowerPlant, SupplyCenter, Barracks, WarFactory, Airfield,
+PatriotBattery], hauler AmericaVehicleChinook ($1200, from
+the SupplyCenter), plant AmericaPowerPlant +5/EB5 ($800).
+China: CC ChinaCommandCenter ($2000, products
+[ChinaVehicleDozer]), builder ChinaVehicleDozer ($1000),
+palette 12, order [PowerPlant, SupplyCenter, Barracks,
+WarFactory, GattlingCannon], hauler ChinaVehicleSupplyTruck
+($600, from the SupplyCenter), plant ChinaPowerPlant +10/EB5
+($1000), defense ChinaGattlingCannon −3 POWERED ($1200).
+GLA: CC GLACommandCenter ($2000, products
+[GLAInfantryWorker] — FakeGLACommandCenter is a decoy with
+empty products, not a kit), builder GLAInfantryWorker ($200,
+DOZER+HARVESTER, from the CC and the SupplyStash), palette
+10, order [SupplyStash, Barracks, ArmsDealer, StingerSite],
+no plant (GLA 0/0, power-exempt by its own data). Build
+orders are labeled AI POLICY: the data carries no skirmish
+build order; the America and GLA orders are the slice-17
+BuildProbe orders (proven), China's is the analogous shape
+from its real palette. Sub-faction generals (AirForce/Laser/
+SuperWeapon/Infantry/Tank/Nuke/Toxin/Stealth/Demolition and
+their SupW/Lazr/Infn template families) are OUT OF SCOPE for
+this slice, declared — the three base factions only.
+
+**GameSession from-scratch mode.** New constructor
+parameters `humanKit`/`aiKit` (both-or-neither, enforced):
+with both given, NO base is scenario-placed — each side
+starts with only its kit (command center on its real start
+anchor, one builder 90,000 milli-units toward the enemy
+anchor — the slice-17 BuildProbe arrangement — plus
+DefaultStartingCash), the retail skirmish opening. The AI
+side is registered in the slice-17 builder mode (it raises
+its own base); the human drives their builder through the
+same construction API; the human auto-haul assist resolves
+the supply structure dynamically (`humanSupplyCenter()`:
+first completed human structure matching the kit's supply
+template) instead of a fixed id. With both kits null the
+session is exactly the pre-built slice-12/17 match, bit for
+bit — and all three standing digests reproduce exactly
+(`4c1560ff…`, `b9ca283d…`, `2beaad7e…`). The match
+machinery is map-general: terrain bake, static scene, and
+neutral statics all build from whatever map is parsed, not
+just Tundra.
+
+**Per-map scene cache.** `SceneCache.fileNameForMap` is the
+ONLY cache-naming rule shared by the JVM probes and the
+Android loader (lowercase basename minus ".map",
+non-alphanumeric runs collapsed to '-', `scene-<slug>.bin`;
+empty → "map"), so a cache written by one is readable by
+the other and no map can poison another's entry. The
+legacy `tundra-static-scene.bin` name is retired by this
+rule (a first launch after the rename simply rebuilds that
+one scene). Proof on a non-Tundra map
+(`probe-src/SceneCacheMapProbe.kt`, Tournament Desert):
+full static build 20.11 s (terrain mesh 182,382 tris, scene
+201,650 tris, 511 placed) → cache load **3.47 s (5.8×)**,
+counts and content hash identical, wrong fingerprint
+rejected; cache file 40,748,412 B.
+
+**Android.** MainActivity gains a "Skirmish setup…" button
+and a setup dialog (your faction / enemy faction / map
+from the census with start counts; "Start skirmish" loads
+the from-scratch match). The census is built on the load
+thread whenever the game archives are reachable — a cached
+TSV + fingerprint sidecar (`filesDir/map-census.tsv`,
+`filesDir/map-census.fp`, fingerprint over MapsZH.big
+alone) is reused when the archive is unchanged, otherwise
+every `.map` entry is parsed through the real engine and
+the skirmish subset kept; the dialog reports honestly when
+the census is still building or empty. The quick path
+(pre-built Tournament Tundra) stays as the default load;
+`loadMatch` is now a wrapper over `loadMatchInternal`,
+shared with the new `loadSkirmish` (per-map cache file,
+session from the chosen kits, power model on). Game packet
+titles come from the bundle (`matchTitle`/`matchDetail`),
+and the slice-13 live narration is unchanged: "Ready to
+play in Xs (cache: hit|miss)" per map. No hand-written map
+table ships in the app — the list always comes from the
+device's own archives.
+
+**What the proof matches taught (measured, then fixed in
+the probe driver — never by weakening assertions).** The
+first driver version (waves of 6+ attack-moving the enemy
+anchor) timed out BOTH probe matches at the 60,000-tick
+cap with both bases intact (match 1: 393/359 combat
+produced, 389 deaths; match 2: 431/77, 197 deaths). March
+traces proved the mechanism in the kernel, twice over.
+First, **neutral pins**: an attack-moving unit that
+acquires a neutral civilian structure in weapon range
+holds fire on it forever — Jarmen Kell fired 61 shots at
+IndustrialBuilding02 for **0 damage every time** (armor
+multiplier 0 for his damage type; the building's HP never
+moved) — and a unit chasing an unreachable neutral
+re-plans to it every tick without falling back to its
+order (a Terrorist frozen 95 units out for 1000+ ticks).
+Second, **the arrival rule**: a MoveTo/AttackMove leg
+completes only when the unit lands within one tick's step
+(~0.67 units) of the exact waypoint, while the separation
+pass displaces crowded units by many units per tick — so
+at 20k ticks on Killing Fields 199 of 201 GLA combat units
+sat in MoveTo around the march point (centroid on it,
+spread 1287) and never became Idle, and the match showed
+0 deaths. Both behaviors are kernel behavior; changing
+either would move the three standing digests, so both are
+OUT of slice-18 scope and recorded here as the honest
+blocker for the next kernel round. The probe driver works
+around them without touching the engine (v2.4): idle units
+MoveTo a staging point 800 units short of the enemy base
+(MoveTo ignores seen enemies and cannot pin), staging is
+measured by POSITION not order state (units physically
+within 300 of the march point, whatever their order, form
+the mass — positions advance every tick regardless of
+arrival), orders go out in batches of 12/24 (one order
+over a 200-unit set spans ~1600 units through the 3-wide
+formation grid), assaults target the NEAREST surviving
+enemy structure to the march point (not the anchor — the
+v2.3 diag razed China to a lone SupplyCenter by 20k, then
+stalled to 40k because masses kept attack-moving the
+anchor while the SupplyCenter stood elsewhere), and once
+no enemy structure stands, all combat units hunt the
+nearest surviving enemy unit. One pairing still timed out
+under v2.4 and was swapped on evidence, not by assertion
+weakening: China-vs-America on Tournament Desert is a
+perpetual attrition war (America's cheap-infantry flood
+reaches 123 units by 50k against China's static
+tank/Gattling defense; both bases intact at the cap), so
+match 1 became America-vs-China, where the same driver
+breaks the symmetry instead of mirroring it.
+
+**Proofs.** `probe-src/SkirmishProbe.kt` (SKIRMISH PROBE
+section of build.sh): kits validate, census 116 parsed / 0
+failures / 62 skirmish, TSV round trip exact. Match 1 —
+Tournament Desert, America (scripted) vs China (builder
+AI): **HUMAN_WON at tick 43,025**, human completed all 6
+order entries, China all 5, combat H=314 A=139, deaths
+458, digest
+`e31ba8c598ea61f332d005e7280d04316440df900dc9097398d9f1361ee8aee1`
+(×2 identical). Match 2 — Killing Fields, GLA (scripted)
+vs China (builder AI): **HUMAN_WON at tick 20,323**,
+human completed all 4, China all 5, combat H=218 A=62,
+deaths 183, digest
+`d8e88cc4c93f958b96c02a21ad0a421906b3b76e540e7ea82e04e979a01831ea`
+(×2 identical). Tests: **1409/1409** (43 new in
+`SkirmishTests.kt`: strict starts + world delegation,
+census info + TSV + skirmish filter, kit validation incl.
+broken-kit detection, registry, scratch setup, AI-raises-
+stash while the passive human builds nothing, human
+builds plant + supply then produces a hauler the assist
+auto-joins, scripted scratch digest ×2, single-kit
+rejection). Android sources compile clean against
+android-34.
+
+**Honest limits.** 1v1 only, despite multi-start maps
+(the first two starts in order; start choice inside a map
+is fixed). No sub-faction generals. The first launch after
+the cache rename rebuilds the Tundra scene once. The
+v2.4 driver is probe-only: on a real phone the human
+player drives manually (and can re-issue orders around
+pins), but the builder AI's armies suffer the neutral-pin
+and arrival-threshold behaviors above — large-AI-army
+matches on neutral-rich maps can still stalemate until
+the kernel round addresses them. The probe driver is not
+a gameplay AI and its mass/staging constants (20/24/12,
+800/300 units) are probe policy, not retail data.
+
+## Stage 4 — in-game audio wiring (slice 19)
+
+Slice 5 built the audio engine (WAV decode, event definitions,
+the deterministic director) but nothing played it. Slice 19 wires
+it into the match, end to end, with the feed as the only new
+moving part: **`zhe.audio.GameAudioFeed`** (pure Kotlin, so the
+JVM probes test the exact code the phone runs). The feed owns a
+slice-5 `AudioDirector` for the sim-event cues and adds the
+presentation policies the director does not own:
+
+- **Sim events → cues** (director): weapon fire via the weapon's
+  own `FireSound`, damage-state sounds at the 1/2 / 1/4 health
+  crossings, death FX, `VoiceCreate` on production, MiscAudio
+  money sounds on supply/produce, and the slice-19 additions —
+  construction placed → SoundEffects `PlaceBuilding`, construction
+  completed → the owner's builder voice (America
+  `DozerUSAVoiceBuildComplete`, China
+  `DozerChinaVoiceBuildComplete`, GLA `WorkerVoiceBuildComplete`).
+  Cancellation has no event anywhere in the data: counted
+  unmapped, never faked.
+- **Under-attack alerts** (feed): a Damage event on a HUMAN-owned
+  entity plays the MiscAudio radar warning (structure / unit
+  variants), throttled to one per 2 seconds of game time; AI-owned
+  damage never alerts the human.
+- **Power edges** (feed): low power is snapshot state, not a
+  kernel event (adding one would move the digests — the feed reads
+  the snapshot flag instead), and the transitions play
+  `BuildingDisabled` / `BuildingEnabled` once each.
+- **UI acks** (feed): select / move / attack orders play the
+  ordered template's own `VoiceSelect` / `VoiceMove` /
+  `VoiceAttack`. Match end plays the Eva victory/defeat dialogs
+  (draws and timeouts play none).
+
+The feed is **output-only by construction**: it reads the kernel's
+append-only event log through a cursor (the slice-16 pattern) and
+snapshot flags, and never writes back — the proof is in the
+gates: **all five standing digests are bit-identical** with audio
+fully wired (`4c1560ff…`, `b9ca283d…`, `2beaad7e…`,
+`e31ba8c5…`, `d8e88cc4…`).
+
+**Playback (Android, no AndroidX).** One streaming `AudioTrack`
+fed by `zhe.audio.PcmMixer` (≤8 voices, oldest dropped; every
+clip resampled to mono 22050 Hz by linear interpolation — the
+census below is why that rate). Decoded clips live in
+`zhe.audio.PcmCache` (LRU, 8 MiB cap; a clip larger than the cap
+plays uncached). Music has no JVM decoder, so the human
+faction's Music.ini game track (America `Track1` → USA_09.mp3,
+GLA `Track2` → GLA_09.mp3, China `Track3` → CHI_09.mp3, all
+resolved in Music.big) is written once to an app-private cache
+file and played looped with `MediaPlayer` — the platform route,
+not a claimed engine feature. A 🔊/🔇 button in the match bar is
+the master mute: it drops live voices, pauses the track and the
+music at once; the HUD shows 🔇 while muted. Audio loads in the
+background after PLAY is ready (seven streamed archives + the
+INI layer), so a slow or failed audio load never delays or
+blocks a match — the game just starts silent. (Nine archive
+names are attempted across both layers; each absent one is
+reported in the status, never guessed.)
+
+**Measured on real data** (`AudioWiringProbe`, build.sh section;
+out/audio-wiring-probe.txt). Layered index over both game
+layers (ZH archives first — AudioEnglish.big is absent from the
+workspace corpus, reported as missing, and the phone opens it
+when the Classic folder carries it): **889/1,410 AudioEvent
+definitions resolve to a file; 475/746 referenced events resolve
+(slice 5's four-archive count was 152); dialogs 2,530/2,568;
+music tracks 58/68.** WAV census: 2,982 headers parsed, 0
+failures — every file is 22050 Hz (2,580) or 44100 Hz (402),
+mono or stereo, PCM or IMA-ADPCM. Decode cost: a 44.1 kHz
+IMA-ADPCM gunfire clip (58,652 frames) decodes first-touch in
+~10–17 ms, a 22.05 kHz PCM voice line (27,872 frames) in
+~4.6 ms; a cache hit costs ~0.01 ms. The scripted feed run over
+the real resolver emitted FIRE (`MarauderTankWeapon` →
+vmarwead.wav, Audio.big), `PlaceBuilding` (gconst1a), two
+structure alerts with one throttled repeat between them, both
+power edges, and the dozer's move ack — every cue naming its
+real archive file.
+
+**Honest limits.** The three `*VoiceBuildComplete` events are
+DEFINED in Voice.ini but their stems exist in **no archive on
+disk** (verified by a full sweep): construction completion is
+silent on this corpus — counted `CONSTRUCT_COMPLETE_UNRESOLVED`,
+never substituted with another sound. (If the missing stems live
+in an archive outside the corpus — the base game's
+AudioEnglish.big is the known absentee — the same mapping plays
+them the moment that archive is present, no code change.) The
+dozer's `VoiceSelect` is likewise defined-but-unresolved here,
+and the dozer has no `VoiceAttack` field at all (correctly —
+UI_ATTACK_NO_FIELD). Device coverage differs from the probe's
+in one documented way: the phone's INI extract is INIZH-only, so
+definitions that exist solely in the base game's Default-layer
+INI files are absent on-device; the ZH layer carries the
+definitions the match references. No ambient loops, no
+positional/3D audio, no adaptive music; rare clips decode on
+first use (one bounded hitch each, the timings above); the
+feed's drain order groups director cues before same-batch
+policy cues rather than perfectly interleaving by tick (audibly
+irrelevant at one drain per snapshot). Tests: **1463/1463**
+(54 new in `AudioWiringTests.kt`: construction mapping for all
+three factions + unknown-faction drop, alert throttle window /
+AI silence / unit variant, power edges, UI acks incl. NoSound
+and missing-field drops, mute semantics, cache cap + LRU order,
+mixer passthrough / stereo fold / clamp / voice cap / resample,
+`ArchiveIndex.ofSources`). Android sources compile clean
+against android-34.
+
+## Stage 4 — superweapons, upgrades, and the kernel-fix round (slice 20)
+
+The last gameplay slice before the single complete delivery. Three
+parts: a kernel-fix round first (part 0 — the only part of this
+slice allowed to move the standing digests, re-baselined and
+retired below), then superweapons (part 1) and upgrades (part 2),
+both built to leave the part-0 digests bit-identical: every new
+system is opt-in or inert in the standing scenarios.
+
+### Part 0 — the kernel fixes (measured, in the order they landed)
+
+Two blockers were carried out of slice 18 with measurements
+attached, and the re-baselining unearthed three more of the same
+class. All five fixes are in `Simulation.kt` / `Ai.kt` /
+`Templates.kt`, each proven by synthetic tests in
+`testKernelFixesSlice20` (tests 1463 → **1490/1490**) and by the
+full probe suite.
+
+1. **Viability filter** (`Simulation.canDamage`). Automatic target
+   acquisition now excludes any target the attacker's primary
+   weapon cannot actually damage: the target armor's multiplier
+   for the weapon's damage type is 0, or the target is an
+   ImmortalBody fixture (fix 5). This is the Jarmen Kell pin of
+   slice 18 (61 SNIPER shots × 0 into StructureArmor). Explicit
+   player orders are NOT filtered — a human may still order fire
+   on anything; the filter governs only what the kernel acquires
+   on its own (auto-engagement, chases, `nearestEnemyWithin`).
+2. **Chase drop.** A unit chasing an enemy it cannot finish no
+   longer freezes forever (slice 18: 1000+ tick stalls). Two
+   measured drop grounds, both returning the unit to its standing
+   order: the chase leg's plan keeps failing for 45 base ticks
+   (~3 throttled attempts — the target is unreachable), or no
+   ≥0.5-unit progress toward the quarry for 90 base ticks —
+   UNLESS the chase is a siege (the quarry is within weapon range
+   + radii + 10 units of the order's own destination; a besieger
+   is never dropped for being jammed at its target). A dropped
+   chase is ignored only while the exact same order stands.
+3. **Arrival rule.** A MoveTo (or an unengaged attack-move)
+   destination leg counts as arrived when, inside a 100-unit zone
+   around the destination, the unit's best closing distance fails
+   to improve by ≥ a quarter of its free closing rate over a
+   150-base-tick window. Measured root cause: packed crowds close
+   at ≈ 3% of free speed (separation shoves back as fast as they
+   advance), so the old exact-point completion (within one tick
+   step, ≈ 0.67 units) never fired — 199 of 201 GLA units were
+   stuck in MoveTo at tick 20,000 in slice 18. A blanket radius
+   was tried and rejected on measurement (blob-edge units sit a
+   full body diameter out; any radius ≥ body size breaks builder
+   approach precision). Builders on assignment are exempt;
+   engaged besiegers never run a destination leg at all, so a
+   siege cannot dissolve under the rule (both restrictions are
+   bisect-verified against SkirmishProbe match 1).
+4. **Goal adjustment radius 2 → 16 cells** — the largest fix by
+   effect. `blockStructureFootprint` blocks a disc of
+   (radius/cell + 1) cells around a structure; the old adjustment
+   ring (radius 2) could not step around ANY faction structure's
+   own footprint (supply centers block ~5–6 cells, the Airfield
+   ~12), so every plan whose goal was a large structure's centre
+   failed structurally in every slice — measured 62,382 of 75,091
+   PathFailed events in one match aimed at a single SupplyCenter.
+   The census cap (largest faction footprint = 12 cells) plus
+   margin sets 16; scenery landmarks with radius > 160 units stay
+   unadjustable (declared). PathFailed to real structures is now
+   zero in the measured matches.
+5. **ImmortalBody fixtures + proportionate defense + hauler
+   re-join** (the three re-baselining discoveries). (a) Templates
+   whose Body class is `ImmortalBody` (the map-placed
+   AngryMobNexus spawners, MaxHealth 99999) take no damage, are
+   never auto-acquired, are excluded from `combatUnitsOf`, and do
+   not count as a surviving force for elimination — before this,
+   GLA could never be eliminated on Dust Devil at all. (b) The
+   AI's defense response is proportionate (≤ 3 Idle defenders per
+   visible intruder, nearest first): the old all-hands response
+   let ONE lingering nexus absorb the entire produced army (132
+   of 136 units at tick 30,000) and starved offense forever.
+   (c) Supply haulers whose bound center died re-join the current
+   center (before: 2 Chinooks idle with zero deliveries for a
+   whole match while the builder AI raised new centers beside
+   them).
+
+**Acceptance pairing.** Slice 18's drawn pairing — scripted China
+vs America AI on Tournament Desert, which even the v2.4
+workaround driver could not decide — now ends **AI_WON at 13,312
+ticks** under the plain driver. Probe budgets for the two
+from-scratch probes were re-measured and raised (60,000 →
+150,000) because the repaired kernel plays full-length wars;
+the decided-by-elimination assertions are unchanged.
+
+**Digest retirement table** (cause: part 0 only — all six fixes
+above; no other change in this range):
+
+| Match | Retired (slice ≤ 19) | Replacement (part 0) |
+|---|---|---|
+| Sim — Tundra, AI vs AI | `4c1560ffcfdb39ccc691299fec26ea413a841e050a8aaa4e78ab0c233a071303` (6,715 ticks, America) | `3e032d929cf577f67db6e33de8d1696109b19a1f422063c13a6a4f383e4268bd` (8,049 ticks, America) |
+| Game — Tundra, scripted vs AI | `b9ca283d…` (slice 12) | `9fb7aa9d1a497b9ab18cbd7aeeb30c504d0974642470d938ffb3d4ecee8c12df` (10,793 ticks, HUMAN_WON) |
+| Build — Dust Devil, builder AI | `2beaad7e9ae54388295606f041ae5e2bbd316ea30131ebc61eaf3c061c2767f8` (36,798 ticks, GLA) | `efa2e3f34211c8faf940165f6b1789b585fd4097a85463a29a4a2dc29fdbb32e` (17,702 ticks, America) |
+| Skirmish 1 — Tournament Desert | `e31ba8c598ea61f332d005e7280d04316440df900dc9097398d9f1361ee8aee1` (43,025 ticks, HUMAN_WON) | `38ab6615925c4e6977bca924f5c64990c3e689f2fbc7b588be051f3218321cc1` (135,094 ticks, HUMAN_WON) |
+| Skirmish 2 — Killing Fields | `d8e88cc4c93f958b96c02a21ad0a421906b3b76e540e7ea82e04e979a01831ea` (20,323 ticks, HUMAN_WON) | `93d2819e6f3aa2ba690bb003cb236b26de86d708f24e58718c814a8df4ddb253` (14,025 ticks, AI_WON) |
+| Skirmish 3 — Tournament Desert | — (drawn in slice 18, no digest) | `88a42b4e3d69ad47896974b29416efefd6ceb75f249d776ee0ed118ba4253997` (13,312 ticks, AI_WON) |
+
+Winner flips in the Build and Skirmish-2 rows are the repaired
+kernel playing both sides honestly: the scripted/AI controllers
+no longer benefit from (or suffer) pathfinding defects, and the
+slice-17/18 scripts were tuned against the defective kernel. The
+probes assert decision, build completion and production — never
+a predetermined winner.
+
+### Part 1 — superweapons (all numbers from the retail data)
+
+Each faction's superweapon structure resolves a full firing spec
+at template load (`ObjectTemplate.superweapon`), chained through
+four data files: the structure's special-power module →
+`SpecialPower` (reload) → `ObjectCreationList` (the delivery) →
+the payload weapon / projectile object → its death weapon or
+blast ring. **21 specs resolve** across the three factions and
+their general variants. The three skirmish weapons:
+
+| Weapon | Structure | Cost / build | Energy | Reload | Payload (from data) |
+|---|---|---|---|---|---|
+| Particle Cannon | AmericaParticleCannonUplink | $5000 / 60 s | −10 | 240,000 ms (7,200 ticks) | 40 pulses × 100 dmg over 10 s, PARTICLE_BEAM, radius 34 (remnant weapon radius 10 × DamageRadiusScalar 3.4) |
+| Scud Storm | GLAScudStorm | $5000 / 60 s | 0 | 300,000 ms (9,000 ticks) | 9 missiles, each 500 EXPLOSION @ radius 50 (ScudStormDamageWeapon); pre-attack 3,000 ms, 550 ms between shots, 9 data scatter offsets × ScatterTargetScalar 120 |
+| Nuclear Missile | ChinaNuclearMissileLauncher | $5000 / 60 s | −10 | 360,000 ms (10,800 ticks) | 3,500 RADIATION, ring falloff: full to radius 60, linear to 300 @ radius 210 (blast ring 6: the largest-MaxDamage ring) |
+
+**Kernel.** A completed superweapon structure charges over its
+reload time (`Entity.swChargeTicks`, charged event at full); the
+charge **pauses while its owner is low-power** (the structures
+draw −10 energy — a powered-down grid freezes the countdown,
+exactly the retail behaviour for powered superweapons).
+`Simulation.fireSuperweapon` validates ownership/readiness and
+schedules the payload's impacts deterministically: particle
+pulses spread evenly across the firing duration, Scud impacts at
+the data's nine scatter offsets, the nuke as a single delayed
+blast (flight 1,500 ms + ring delay 1,180 ms = 81 ticks).
+Impacts run through the kernel's existing splash rule and
+`dealDamage`, so armor and damage types apply as data says.
+`GameSession.orderLaunchSuperweapon` is the player order; the
+snapshot carries charge permille + readiness.
+
+**AI + UI.** The builder AI takes the superweapon structure as
+the FINAL goal of its build order (opt-in: `GameSession
+.aiSuperweapon`, on for on-device matches, off in every probe)
+and fires on one deterministic rule: the enemy command center if
+alive, else the enemy structure with the most enemy neighbours
+within 100 units (ties → lowest id). On device, a selected ready
+superweapon shows a LAUNCH button; tapping arms targeting mode
+and the next map tap is the strike point (cancel in the panel).
+Charge % shows in the panel and refreshes on interaction.
+
+**Honest limits (part 1).** Damage is real; presentation is
+minimal — the beam/missiles are scheduled damage events, not
+rendered effects. The Scud's data secondary damage (150 @
+radius 200) is not in the kernel's weapon model and is not
+applied. The nuke's lingering radiation field
+(`OCL_NukeRadiationField`) is not modeled. The nuke's
+time-to-blast is an anchored approximation (flight time + the
+blast ring's own delay, both from data). The Scud's
+between-shots delay is random in retail (Min:100 Max:1000 ms);
+the kernel uses the deterministic midpoint, 550 ms. The four new
+sim events have no sound mapping in the loaded data and are
+counted unmapped by the audio director — never substituted.
+
+### Part 2 — upgrades / research
+
+**Census (from Data_INI_Upgrade.ini + the real command sets).**
+82 `Upgrade` blocks, **81 distinct** (one duplicated name,
+last-wins). Cost/time live on the blocks (time in seconds);
+whether an upgrade is per-player or per-object scope comes from
+its CommandButton's `Command` (`PLAYER_UPGRADE` /
+`OBJECT_UPGRADE`) — only 35 of 82 blocks declare the field
+themselves. The resolved graph: **81 upgrades, 464 research
+options across 223 command sets, 120 CommandSetUpgrade swaps**.
+
+**Category (أ) — applied for real.** (1) Research itself: the
+full catalog, per-player researched set (PLAYER scope) and
+per-entity set (OBJECT scope), produced through the existing
+factory-queue mechanism at the structure whose effective command
+set offers the button (`Simulation.enqueueResearch`; PLAYER
+upgrades dedupe across all of the player's factories). (2)
+**EnergyBonus**: applied per-entity in `powerState()` through
+the `PowerPlantUpgrade.TriggeredBy` link parsed at load —
+America's plant 5 → 10 with Advanced Control Rods (SupW variant
+5 → 20 via its own upgrade name; Lazr 8 → 16). (3)
+**CommandSetUpgrade swaps**: a factory's effective set follows
+its researched triggers (entity's own OBJECT set ∪ player's
+PLAYER set), and `productsOf` / `researchOptions` follow the
+swapped set — e.g. the China nuclear silo gains its
+`ChinaNuclearMissileCommandSetUpgrade` products after
+`Upgrade_ChinaMines`. The legacy `productsOf` path is used
+bit-identically whenever nothing relevant is researched.
+
+**Category (ب) — researched and recorded, effect deferred,
+declared.** Every PLAYER_UPGRADE stat effect: retail binds them
+through WeaponSet/ArmorSet `Conditions = PLAYER_UPGRADE` and
+`WeaponBonus = PLAYER_UPGRADE …` fields that never name the
+triggering upgrade (the binding is engine-internal), so no
+honest data-driven application exists yet — Composite Armor,
+Chain Guns, TOW Missiles, Chem Suits and friends research,
+queue and complete, but change no stat. Likewise
+SET_NORMAL_UPGRADED locomotors, per-unit OBJECT_UPGRADE add-ons
+(drones, Overlord attachments), and minefields (Mines research
+does unlock the EMP-mines BUTTON through its command-set swap —
+a category-(أ) availability effect; mine entities are not a
+kernel system). China's plant `EnergyBonus = 5` is deliberately
+NOT applied via any upgrade: its own INI comment assigns the
+bonus to the player-triggered overcharge ability, which the
+kernel does not model.
+
+**AI + UI.** The builder AI researches a short deterministic
+per-faction list once its build order stands (`GameSession
+.aiResearchList` — null in every probe, the AI kit's list on
+device: America [AdvancedControlRods, TOWMissile], China
+[Mines, ChainGuns], GLA [ScorpionRocket]; every entry verified
+to sit on a build-order structure). On device, factory/structure
+panels show research buttons with real cost/time and
+researched/queued states; the production queue shows research
+items by name.
+
+**Tests.** Slice 20 adds 79 checks (`SuperweaponUpgradeTests.kt`:
+the parse chain for all three payload shapes, the
+charge/low-power-pause/fire/impact cycle per kind, research
+validation + scope uniqueness + EnergyBonus in `powerState()` +
+the CommandSetUpgrade product swap, AI opt-in firing and
+research) → **1569/1569**. Android sources compile clean against
+android-34. All six part-0 digests remain bit-identical with
+parts 1+2 in place — every new system is opt-in or inert in the
+standing scenarios (verified by the full probe suite).
+
+## Stage 4 — Community Patch INI layer (slice 21)
+
+The user's call (2026-10-24): the delivered build runs the data the
+Generals Online community actually plays — the Community Patch core
+INI set — not retail-with-its-bugs, whenever the patch archive sits
+in one of the game folders. The archive is
+`500_900_CommunityPatch_CoreINI.big` (12,828,460 B, MD5
+`037de7b3b22cd2236205cb09c48301bd`), **2,269 entries, all `.ini`** —
+a complete INI override layer that shadows retail in load order.
+
+**Shadowing is by ROLE, never by filename.** A filename census
+first: only 134 of the 2,269 entries share a path with a current
+layer file, because the patch REORGANIZED the tree (retail's flat
+`Data\INI\Object\AmericaVehicle.ini` becomes a per-unit tree under
+`Object\Faction\…`, `Object\Shared\…`, `Object\Campaign\…`), and its
+flat monolith files (`Data\INI\Object\AmericaVehicle.ini`,
+`CommandSet.ini`, `CommandButton.ini`, …) are **zero-byte
+placeholders** — 67 of them; all real content lives in the deep
+tree plus top-level single files. So `zhe.sim.IniPatchLayer`
+classifies every entry by normalized path into the roles the
+simulation consumes, preserving archive index order (the order the
+patched game itself parses): Object files (2,147) + `Default\Object.ini`,
+split CommandSet files (17), split CommandButton files (17), and
+the single-document roles (Weapon / Armor / Locomotor / GameData /
+SpecialPower / ObjectCreationList / Upgrade). A principled rule
+falls out of the placeholder discovery: **a single-document role
+adopts the patch document only if it defines ≥1 block — an empty
+patch document shadows nothing**, so a placeholder can never blank
+out the game. Consumed by the sim: **2,189 of 2,269**. The other 80
+are declared inert for us, by name in the census output: AIData
+(our AI does not read AIData), Campaign / ChallengeMode (campaign
+scripting is the standing exclusion), and the presentation family
+(FXList, ParticleSystem, Voice, Music, InGameUI, ControlBarScheme,
+WindowTransitions, …) plus the patch's `Default\` variants of roles
+the loader reads in top-level form.
+
+**Object composition is the engine's, not wholesale replacement.**
+The patch's object files are PARTIAL overrides — its
+`AirF_AmericaAirfield.ini` is 1,059 lines of Draw/presentation
+modules with no Side/BuildCost/Body at all. `mergeObjectBlocks`
+(used only when a patch layer is applied; the retail-only path is
+untouched) composes same-name Object blocks in encounter order:
+scalar fields replace per key, named module children replace by
+(kind, ModuleTag), unnamed children replace by (kind, `Conditions`)
+— the condition is the identity the data model itself uses for
+WeaponSet/ArmorSet variants, so the patch's PLAYER_UPGRADE-only
+ArmorSet on the GLA Arms Dealer leaves its NONE set standing.
+Command sets/buttons layer by name (the patch renames sets —
+`AmericaVehicleDozerCommandSet` → `AmericaDozerCommandSet` — and
+its objects point at the new names); single-document roles replace
+wholesale (the patch's files there are complete: its Weapon.ini
+defines exactly the retail count, 363 weapons).
+
+**Two parser root causes found by measurement, fixed at the root.**
+The patch writes most files FLUSH-LEFT (no indentation). The INI
+parser's structural header test — "followed by an `End` at the same
+indent ⇒ empty-bodied header" — then misfires on the last field
+before every `End`: the field phantom-opens, its `End` closes the
+phantom, and the next real header is swallowed as a field of the
+still-open block. Whole files collapsed into their first block
+(CommandSet files: 28 sets parsed as 1; SpecialPower.ini: 69 of 79
+blocks). The fix is two scoped rules in `IniParser.opensBlock`: a
+bare numeric key is a slot entry, never a header; and an unknown
+`key = value` line outside a Draw module is always a field — the
+condition-state family inside Draw modules is the one genuine '='
+sub-header, and it keeps the structural path (an earlier blanket
+version of the second rule broke exactly that: retail dozers lost
+their CommandSets through unopened `ConditionState = …` states —
+caught by the graph census, fixed by the Draw scoping). Regression
+tests pin all three shapes; the six retail digests below are the
+standing proof the retail parse did not move.
+
+**The typed census (PatchCensusProbe, `out/patch-census.txt`) —
+what the layer actually changes in what the simulation sees.**
+Raw-text diffs are meaningless here (the patch reformats freely:
+`300` vs `300.0`, `200%` vs `200.0%` — a crude scan's suspected
+HazMatHumanArmor FLAME change was exactly such an artifact), so
+the census diffs the two loaded TemplateDbs field by field:
+
+- Templates: 1,869 retail → 1,871 patched (+2 patch-only:
+  `GC_Chem_GLAHole`, `GC_Slth_GLAHole`); 0 lost. Only **12** common
+  templates carry a typed change — side reassignments of
+  sub-faction units (an Air-Force Chinook to its own general, a
+  Laser Hellfire drone likewise, a Spectre howitzer China→America),
+  civilian limos re-pointed at `CivilianCarBombCommandSet`, and the
+  patch repairing retail's malformed `CommandSet = = GLADemoTrap…`
+  value.
+- Weapons: 363 both; **5 changed** — Chem Stinger missiles
+  50,000→40,000 and 40,000→30,000 damage, the two Chem suicide
+  weapons' PrimaryDamage 200,000→0 (their damage moves off the
+  weapon itself in the patch's model), Lazr Crusader gun delay
+  69→60 ticks.
+- Armors: 53 both, **0 coefficient changes** at the typed level.
+  Locomotors: 182 both, 0 changes. GameData scalars identical
+  (starting cash 10,000, supply box 75, low-power/build speeds).
+- Graphs: producers 71 = 71 and builders 17 = 17 with **zero**
+  changed product lists or palettes; research 81 upgrades / 225
+  command sets both; superweapon structures resolved 21 = 21.
+- Render resolution (TemplateModels): 3 of 1,869 templates resolve
+  to a different base model — one real prop reskin
+  (`chainlinkfence01`: PMWallChn1 → PMWallChn2) and two projectile
+  templates whose "NULL" model name becomes none. Because one
+  placed prop does change, **the patch archive joins the
+  SceneCache fingerprint** when present (the cache is keyed on
+  index data, so this costs nothing measurable); sim state is
+  never cached at all.
+
+**On device.** EngineLoader resolves the archive by base name
+through the same layered source as every other archive (either
+game folder), parses the layer once, logs `Community Patch:
+active — 2269 INI entries layered over retail (2189 feed the
+simulation)` or `Community Patch: absent — retail data`, and the
+skirmish setup dialog names the data layer before the match
+(`Data: Community Patch (…) layered over retail ZH` / `Data:
+retail Zero Hour …`). The TemplateModels cache key carries the
+layer, so patched and retail model resolutions never cross-serve.
+
+**Gates.** Tests **1597/1597** (28 new checks: layer
+classification, archive order, empty-shadows-nothing,
+partial-override composition, the three parser shapes). Retail
+configuration (patch absent): the six standing digests are
+**bit-identical** — Sim `3e032d92…`, Game `9fb7aa9d…`, Build
+`efa2e3f3…`, Skirmish1 `38ab6615…`, Skirmish2 `93d2819e…`,
+Skirmish3 `88a42b4e…`. Patched configuration: the same six
+scenarios re-run with the layer active (`out/*-probe-patched.txt`),
+each deterministic ×2 and ending in elimination — and all six
+digests **coincide with the retail set**. That is the measured
+truth, and it is checkable from the census: the six scenarios
+field base-faction America/China/GLA forces only, and none of the
+12 changed templates (sub-faction and civilian entries) or 5
+changed weapons (Chem/Lazr-specific) participates in any of them,
+while the graphs, GameData and superweapon resolutions the
+scenarios do exercise are identical under the layer. So the
+patched digest set equals the retail set *for these scenarios* —
+the census's named typed diffs are the proof the layer bites,
+the ×2 patched runs are the proof it stays deterministic; a
+scenario fielding Chem or Lazr forces is the obvious future
+addition if a differing patched digest is ever wanted as a gate.
+Android sources compile clean against android-34.
+
+**Honest limits.** The layer affects simulation data only: none
+of the patch's UI/window/presentation content is rendered (its
+`.wnd` and ControlBar data are in the unconsumed 80). Detection is
+by exact base name only. The audio INI layer stays retail — the
+device audio load reads the retail extract, and the patch's
+Voice/MiscAudio files sit in the inert set; if a future slice
+layers audio, the same IniPatchLayer roles apply. Sub-faction
+(general-specific) kits remain out of scope as declared in
+slice 18, so several of the 12 typed template changes are visible
+in data but not fielded by the 1v1 base-faction matches.
+
 ## Honest gaps — what is NOT parsed yet
 
 - **Terrain texture pixels**: the sampling pipeline is implemented
@@ -1711,7 +2959,9 @@ they are simulation inputs, rebuilt from source data every launch.
   assorted desert/transition tiles with no same-stem file anywhere). Two refinements also remain: blends mix with a
   constant flag-derived weight rather than the records' per-pixel
   alpha masks, and cliff cells sample their tile's quadrant darkened
-  instead of applying the cliff records' custom-UV stretch.
+  instead of applying the cliff records' custom-UV stretch (slice 15
+  tried and rejected a cruder dominant-axis reprojection instead —
+  see its section for the evidence).
 - **.map PolygonTriggers bodies** (only the leading trigger count is
   read), **SidesList teams + PlayerScriptsList** (player sides are
   decoded; the team dictionaries and script trees after them are not),

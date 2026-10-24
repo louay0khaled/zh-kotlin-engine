@@ -38,6 +38,12 @@ java -Djava.awt.headless=true -cp out/game-probe.jar:out/stage1.jar probe.GamePr
   out/extract \
   "$HOME/workspace/user/files/MapsZH_2_7444.big" | tee out/game-probe.txt
 
+echo "================ BUILD PROBE (stage 4 slice 17: AI builds from scratch + power, real data) ================"
+"$KOTLINC" -cp out/stage1.jar probe-src/BuildProbe.kt -include-runtime -d out/build-probe.jar
+java -Djava.awt.headless=true -cp out/build-probe.jar:out/stage1.jar probe.BuildProbeKt \
+  out/extract \
+  "$HOME/workspace/user/files/MapsZH_2_7444.big" | tee out/build-probe.txt
+
 echo "================ TEXTURED RENDER (stage 2, real texels) ================"
 if [ -f data/TexturesZH.big ] || [ -f data/TerrainZH.big ] || [ -f data/Terrain.big ]; then
   "$KOTLINC" -cp out/stage1.jar probe-src/MapTexturedRender.kt -include-runtime -d out/map-textured-render.jar
@@ -75,6 +81,16 @@ if [ -f data/AudioZH.big ] || [ -f data/AudioEnglishZH.big ] || [ -f data/Speech
     data | tee out/audio-probe.txt
 else
   echo "no audio archives in data/; audio probe skipped"
+fi
+
+echo "================ AUDIO WIRING PROBE (stage 4 slice 19: feed + layered resolution + music) ================"
+if [ -f data/AudioZH.big ] || [ -f data/AudioEnglishZH.big ] || [ -f data/SpeechZH.big ] || [ -f data/SpeechEnglishZH.big ] || [ -f data/Audio.big ] || [ -f data/Speech.big ] || [ -f data/Music.big ]; then
+  "$KOTLINC" -cp out/stage1.jar probe-src/AudioWiringProbe.kt -include-runtime -d out/audio-wiring-probe.jar
+  java -Xmx3g -Djava.awt.headless=true -cp out/audio-wiring-probe.jar:out/stage1.jar probe.AudioWiringProbeKt \
+    out/extract \
+    data | tee out/audio-wiring-probe.txt
+else
+  echo "no audio archives in data/; audio wiring probe skipped"
 fi
 
 echo "================ RENDER3D PROBE (stage 4 slice 6) ================"
@@ -115,6 +131,67 @@ if [ -f "$HOME/workspace/user/files/W3DZH.big" ] && [ -f "$HOME/workspace/user/f
     out | tee out/scene-probe.txt
 else
   echo "scene archives missing; scene render skipped"
+fi
+
+echo "================ SKIRMISH PROBE (stage 4 slice 18: faction + map choice, from-scratch matches) ================"
+"$KOTLINC" -cp out/stage1.jar probe-src/SkirmishProbe.kt -include-runtime -d out/skirmish-probe.jar
+java -Djava.awt.headless=true -cp out/skirmish-probe.jar:out/stage1.jar probe.SkirmishProbeKt \
+  out/extract \
+  "$HOME/workspace/user/files/MapsZH_2_7444.big" | tee out/skirmish-probe.txt
+
+echo "================ SCENE CACHE MAP PROBE (stage 4 slice 18: per-map cache, non-Tundra map) ================"
+if [ -f "$HOME/workspace/user/files/W3DZH.big" ] && [ -f data/W3D.big ] \
+   && [ -f "$HOME/workspace/user/files/MapsZH_2_7444.big" ] \
+   && [ -f "$HOME/workspace/user/files/INIZH_0_awf8.big" ] \
+   && [ -f data/TexturesZH.big ] && [ -f data/Textures.big ] \
+   && [ -f data/TerrainZH.big ] && [ -f data/Terrain.big ]; then
+  "$KOTLINC" -cp out/stage1.jar probe-src/SceneCacheMapProbe.kt -include-runtime -d out/scene-cache-map-probe.jar
+  java -Djava.awt.headless=true -cp out/scene-cache-map-probe.jar:out/stage1.jar probe.SceneCacheMapProbeKt \
+    "$HOME/workspace/user/files/MapsZH_2_7444.big" \
+    "$HOME/workspace/user/files/INIZH_0_awf8.big" \
+    out/extract \
+    "$HOME/workspace/user/files/W3DZH.big" \
+    data/W3D.big \
+    data/TexturesZH.big \
+    data/Textures.big \
+    data/TerrainZH.big \
+    data/Terrain.big \
+    "Tournament Desert.map" \
+    out/scene-cache-test | tee out/scene-cache-map-probe.txt
+else
+  echo "layered scene archives missing; scene cache map probe skipped"
+fi
+
+echo "================ PATCH CENSUS (stage 4 slice 21: Community Patch layer, typed diff) ================"
+if [ -f data/500_900_CommunityPatch_CoreINI.big ]; then
+  "$KOTLINC" -cp out/stage1.jar probe-src/PatchCensusProbe.kt -include-runtime -d out/patch-census.jar
+  java -Xmx3g -Djava.awt.headless=true -cp out/patch-census.jar:out/stage1.jar probe.PatchCensusProbeKt \
+    out/extract \
+    data/500_900_CommunityPatch_CoreINI.big | tee out/patch-census.txt
+else
+  echo "community patch archive missing; patch census skipped"
+fi
+
+echo "================ PATCHED PROBES (stage 4 slice 21: the six digest scenarios, patch layer active) ================"
+if [ -f data/500_900_CommunityPatch_CoreINI.big ]; then
+  java -Djava.awt.headless=true -cp out/sim-probe.jar:out/stage1.jar probe.SimProbeKt \
+    out/extract \
+    "$HOME/workspace/user/files/MapsZH_2_7444.big" \
+    data/500_900_CommunityPatch_CoreINI.big | tee out/sim-probe-patched.txt
+  java -Djava.awt.headless=true -cp out/game-probe.jar:out/stage1.jar probe.GameProbeKt \
+    out/extract \
+    "$HOME/workspace/user/files/MapsZH_2_7444.big" \
+    data/500_900_CommunityPatch_CoreINI.big | tee out/game-probe-patched.txt
+  java -Djava.awt.headless=true -cp out/build-probe.jar:out/stage1.jar probe.BuildProbeKt \
+    out/extract \
+    "$HOME/workspace/user/files/MapsZH_2_7444.big" \
+    data/500_900_CommunityPatch_CoreINI.big | tee out/build-probe-patched.txt
+  java -Djava.awt.headless=true -cp out/skirmish-probe.jar:out/stage1.jar probe.SkirmishProbeKt \
+    out/extract \
+    "$HOME/workspace/user/files/MapsZH_2_7444.big" \
+    data/500_900_CommunityPatch_CoreINI.big | tee out/skirmish-probe-patched.txt
+else
+  echo "community patch archive missing; patched probes skipped"
 fi
 
 echo "================ SCENE CACHE PROBE (stage 4 slice 13: fast start) ================"
