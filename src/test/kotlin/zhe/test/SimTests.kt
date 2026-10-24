@@ -47,6 +47,7 @@ fun testSim() {
     testPassabilityFromMapFixture()
     testSplash()
     testSimPathFailed()
+    testKernelFixesSlice20()
     testSimDynamicRepath()
     testSimMazeWalk()
     testSimArmedStatic()
@@ -687,18 +688,23 @@ private fun testSplash() {
 }
 
 private fun testSimPathFailed() {
-    // A solid 5x5 blocked block centred on the goal cell: the goal cannot
-    // even be adjusted (radius 2), so the order fails with PATH_FAILED
-    // and the unit does not move.
+    // A full-height wall seals the goal's region off: every adjusted
+    // goal cell is passable but UNREACHABLE, so A* finds no route,
+    // the order fails with PATH_FAILED and the unit does not move.
+    // (Slice 20: the goal-adjustment radius grew from 2 to 16 cells
+    // — census: real structure footprints block discs up to ~12
+    // cells — so the old "5x5 block" fixture no longer seals
+    // anything: adjustment legitimately finds a border cell. A
+    // disconnection is the radius-independent failure.)
     val blocked = HashMap<Pair<Int, Int>, Int>()
-    for (ty in 1..5) for (tx in 1..5) blocked[tx to ty] = PassabilityGrid.REASON_FRAME
+    for (ty in 0..6) blocked[3 to ty] = PassabilityGrid.REASON_FRAME
     val grid = PassabilityGrid.of(7, 7, blocked)
     val sim = Simulation(null, grid)
     val p = sim.addPlayer("P1", "Test", 0, 0, 0)
     val unit = sim.spawn(
         simTank("Mover", 100_000, null, ArmorStats.NONE, radiusMilli = 5_000), p.id, 5_000, 5_000
     )
-    unit.order = Order.MoveTo(35_000, 35_000) // centre of the blocked goal cell (3,3)
+    unit.order = Order.MoveTo(55_000, 35_000) // behind the wall, cell (5,3)
     sim.run(30)
     Check.isTrue(
         "simfail.eventLogged",
@@ -720,6 +726,280 @@ private fun testSimPathFailed() {
     Check.eq("simfail.adjustedArrival", 15_000L to 15_000L, unit2.xMilli to unit2.yMilli)
     Check.eq("simfail.adjustedOrderDone", Order.Idle, unit2.order)
     Check.isTrue("simfail.noFailureLogged", sim2.events.none { it is SimEvent.PathFailed })
+}
+
+// ------------------------------------------------------------------
+// Slice 20 part 0: kernel fixes — immune-target pin + arrival rule.
+// The scenarios are the synthetic reductions of the two measured
+// slice-18 probe traces (Kell's 61 zero-damage shots; the terrorist
+// frozen 1000+ ticks; 199/201 crowd units never completing MoveTo).
+// ------------------------------------------------------------------
+
+private fun testKernelFixesSlice20() {
+    // (a) A weapon that cannot hurt a target NEVER auto-acquires it:
+    // SNIPER vs an armor with SNIPER 0% (the real StructureArmor row).
+    run {
+        val structArmor = ArmorStats("Struct", mapOf("SNIPER" to 0), 10_000)
+        val sniperWeapon = simWeapon(name = "Sniper", type = "SNIPER", damageMilli = 180_000, delayTicks = 30)
+        val sim = Simulation()
+        val p1 = sim.addPlayer("P1", "Test", 0, 0, 0)
+        val sniper = sim.spawn(simTank("Kell", 100_000, sniperWeapon, ArmorStats.NONE), p1.id, 0, 0)
+        val building = sim.spawnStatic(
+            simStructure("CivilBuilding", 500_000, null, structArmor), 50_000, 0, ownerId = -1
+        )
+        // Alone with the immune building in range, the sniper walks
+        // its attack-move straight past: no shots, exact arrival.
+        sniper.order = Order.AttackMoveTo(200_000, 0)
+        sim.run(300)
+        Check.eq("pin.alone.noShots", 0L, sim.totalShotsFired)
+        Check.eq("pin.alone.buildingUnhurt", 500_000L, building.healthMilli)
+        Check.eq("pin.alone.arrived", 200_000L to 0L, sniper.xMilli to sniper.yMilli)
+        Check.eq("pin.alone.orderDone", Order.Idle, sniper.order)
+    }
+    // (a2) With a damageable enemy also in range, fire goes to it —
+    // never to the immune building standing closer.
+    run {
+        val structArmor = ArmorStats("Struct", mapOf("SNIPER" to 0), 10_000)
+        val sniperWeapon = simWeapon(name = "Sniper", type = "SNIPER", damageMilli = 180_000, delayTicks = 30)
+        val sim = Simulation()
+        val p1 = sim.addPlayer("P1", "Test", 0, 0, 0)
+        val p2 = sim.addPlayer("P2", "Test", 0, 0, 0)
+        val sniper = sim.spawn(simTank("Kell", 100_000, sniperWeapon, ArmorStats.NONE), p1.id, 0, 0)
+        val building = sim.spawnStatic(
+            simStructure("CivilBuilding", 500_000, null, structArmor), 50_000, 0, ownerId = -1
+        )
+        val enemy = sim.spawn(simTank("Target", 100_000, null, ArmorStats.NONE), p2.id, 120_000, 0)
+        sniper.order = Order.AttackMoveTo(200_000, 0)
+        sim.run(60)
+        Check.isTrue("pin.mixed.enemyKilled", !enemy.alive)
+        Check.eq("pin.mixed.buildingUnhurt", 500_000L, building.healthMilli)
+        Check.eq(
+            "pin.mixed.noShotsAtBuilding", 0,
+            sim.events.count { it is SimEvent.Fire && it.targetId == building.id }
+        )
+    }
+    // (b) A chase that can never close (the quarry is re-placed out
+    // of reach every tick, always inside vision) is dropped for the
+    // rest of the order: the chaser falls back to its destination
+    // and completes the attack-move instead of chasing forever.
+    run {
+        val sim = Simulation()
+        val p1 = sim.addPlayer("P1", "Test", 0, 0, 0)
+        val p2 = sim.addPlayer("P2", "Test", 0, 0, 0)
+        val chaser = sim.spawn(
+            simTank(
+                "Chaser", 100_000,
+                simWeapon(name = "Gun", rangeMilli = 30_000), ArmorStats.NONE,
+                speedMilliPerSec = 20_000
+            ),
+            p1.id, 0, 0
+        )
+        val quarry = sim.spawn(
+            simTank("Quarry", 100_000, null, ArmorStats.NONE, speedMilliPerSec = 0),
+            p2.id, 90_000, 90_000
+        )
+        chaser.order = Order.AttackMoveTo(200_000, 0)
+        var ticks = 0
+        while (chaser.order != Order.Idle && ticks < 1500) {
+            quarry.xMilli = chaser.xMilli + 90_000
+            quarry.yMilli = chaser.yMilli + 90_000
+            sim.step()
+            ticks++
+        }
+        Check.eq("chase.orderCompleted", Order.Idle, chaser.order)
+        Check.eq("chase.reachedDestination", 200_000L to 0L, chaser.xMilli to chaser.yMilli)
+        Check.eq("chase.neverFired", 0L, sim.totalShotsFired)
+        Check.isTrue("chase.completedBeforeCap ($ticks ticks)", ticks < 1500)
+    }
+    // (b2) The siege exemption: a unit attack-moving onto a structure
+    // it can see but cannot yet reach (a ring of friendly bodies
+    // holds it outside weapon range) must NOT drop the chase — the
+    // slice-20 BuildProbe regression, where the dropped chase made
+    // the last enemy structure permanently immune. Once the ring
+    // steps aside, the same order closes and kills.
+    run {
+        val grid = PassabilityGrid.of(40, 40, emptyMap())
+        val sim = Simulation(null, grid)
+        val p1 = sim.addPlayer("P1", "Test", 0, 0, 0)
+        val p2 = sim.addPlayer("P2", "Test", 0, 0, 0)
+        val target = sim.spawnStatic(
+            simStructure("TargetBuilding", 100_000, null, ArmorStats.NONE), 200_000, 200_000, ownerId = p2.id
+        )
+        // Ring of the ATTACKER's own idle bodies around the target,
+        // holding the attacker outside its 30-unit weapon range.
+        val ring = (0 until 8).map { i ->
+            val ang = i * 45.0
+            val rx = 200_000 + (45_000 * kotlin.math.cos(Math.toRadians(ang))).toLong()
+            val ry = 200_000 + (45_000 * kotlin.math.sin(Math.toRadians(ang))).toLong()
+            sim.spawn(
+                simTank("Blocker$i", 100_000, null, ArmorStats.NONE, speedMilliPerSec = 0, radiusMilli = 12_000),
+                p1.id, rx, ry
+            )
+        }
+        val attacker = sim.spawn(
+            simTank(
+                "Besieger", 100_000,
+                simWeapon(name = "Gun", rangeMilli = 30_000, damageMilli = 60_000), ArmorStats.NONE,
+                speedMilliPerSec = 20_000
+            ),
+            p1.id, 200_000, 90_000
+        )
+        attacker.order = Order.AttackMoveTo(200_000, 200_000)
+        // The ring holds its ground (positions re-pinned every tick —
+        // separation alone would let a pressing attacker burrow
+        // through a ring of yielding bodies, which is a different
+        // scenario than the siege queue this test isolates).
+        val ringSpots = ring.map { it.xMilli to it.yMilli }
+        repeat(400) {
+            ring.forEachIndexed { i, b ->
+                b.xMilli = ringSpots[i].first
+                b.yMilli = ringSpots[i].second
+            }
+            sim.step()
+        }
+        // Jammed at the ring: no shots (out of range), full target
+        // health — and the order must still be the live attack-move
+        // (the buggy rule dropped the chase, stall-completed the
+        // order at the ring, and the building became untouchable).
+        Check.eq("siege.noShotsYet", 0L, sim.totalShotsFired)
+        Check.eq("siege.targetUnhurt", 100_000L, target.healthMilli)
+        Check.eq("siege.orderAlive", Order.AttackMoveTo(200_000, 200_000), attacker.order)
+        // The ring steps aside; the standing order finishes the job.
+        for (b in ring) {
+            b.xMilli = 20_000
+            b.yMilli = 20_000 + ring.indexOf(b) * 15_000L
+        }
+        var ticks = 0
+        while (target.alive && ticks < 600) {
+            sim.step()
+            ticks++
+        }
+        Check.isTrue("siege.targetKilledAfterRingClears", !target.alive)
+    }
+    // (d) The large-footprint goal: a structure whose blocked
+    // footprint disc spans ~6 cells (the real AmericaSupplyCenter:
+    // radius 52 units) must still be plannable-to. With the old
+    // adjustment radius of 2 cells, every plan to its centre failed
+    // structurally and the order was cleared on the spot — the
+    // measured BuildProbe defect (62,382 PathFailed events to one
+    // supply centre). The attacker must keep its order, walk to the
+    // footprint's edge, and kill it.
+    run {
+        val blocked = HashMap<Pair<Int, Int>, Int>()
+        for (ty in 0 until 40) {
+            for (tx in 0 until 40) {
+                val cx = tx * 10_000L + 5_000L
+                val cy = ty * 10_000L + 5_000L
+                val dx = cx - 200_000L
+                val dy = cy - 200_000L
+                if (dx * dx + dy * dy <= 52_000L * 52_000L) {
+                    blocked[tx to ty] = PassabilityGrid.REASON_FRAME
+                }
+            }
+        }
+        val grid = PassabilityGrid.of(40, 40, blocked)
+        val sim = Simulation(null, grid)
+        val p1 = sim.addPlayer("P1", "Test", 0, 0, 0)
+        val p2 = sim.addPlayer("P2", "Test", 0, 0, 0)
+        val big = sim.spawnStatic(
+            simStructure("BigDepot", 100_000, null, ArmorStats.NONE, radiusMilli = 52_000),
+            200_000, 200_000, ownerId = p2.id
+        )
+        val attacker = sim.spawn(
+            simTank(
+                "Attacker", 100_000,
+                simWeapon(name = "Gun", rangeMilli = 150_000, damageMilli = 60_000), ArmorStats.NONE,
+                speedMilliPerSec = 30_000
+            ),
+            p1.id, 200_000, 60_000
+        )
+        attacker.order = Order.AttackMoveTo(200_000, 200_000)
+        sim.run(3)
+        Check.isTrue("bigfoot.orderSurvivesPlanning", attacker.order != Order.Idle)
+        var ticks = 0
+        while (big.alive && ticks < 1500) {
+            sim.step()
+            ticks++
+        }
+        Check.isTrue("bigfoot.structureKilled ($ticks ticks)", !big.alive)
+        Check.eq(
+            "bigfoot.noPlanFailuresToIt", 0,
+            sim.events.count { it is SimEvent.PathFailed && it.goalXMilli == 200_000L && it.goalYMilli == 200_000L }
+        )
+    }
+    // (c) The crowd: eight movers ordered onto one point all complete
+    // the order (pre-fix at most the first arrivals ever did — the
+    // rest orbited the packed centre in MoveTo forever).
+    run {
+        val grid = PassabilityGrid.of(40, 40, emptyMap())
+        val sim = Simulation(null, grid)
+        val p = sim.addPlayer("P1", "Test", 0, 0, 0)
+        val spawns = listOf(
+            120_000L to 200_000L, 280_000L to 200_000L, 200_000L to 120_000L, 200_000L to 280_000L,
+            143_000L to 143_000L, 257_000L to 143_000L, 143_000L to 257_000L, 257_000L to 257_000L
+        )
+        val movers = spawns.mapIndexed { i, (x, y) ->
+            sim.spawn(
+                simTank("Mover$i", 100_000, null, ArmorStats.NONE, radiusMilli = 10_000),
+                p.id, x, y
+            )
+        }
+        for (m in movers) m.order = Order.MoveTo(200_000, 200_000)
+        var ticks = 0
+        while (movers.any { it.order != Order.Idle } && ticks < 3000) {
+            sim.step()
+            ticks++
+        }
+        Check.isTrue(
+            "crowd.allArrived ($ticks ticks, ${movers.count { it.order != Order.Idle }} still moving)",
+            movers.all { it.order == Order.Idle }
+        )
+        Check.isTrue("crowd.beforeCap ($ticks ticks)", ticks < 3000)
+    }
+    // (c2) Control: a lone mover still arrives at the EXACT point —
+    // the stall rule must not turn into a radius shortcut.
+    run {
+        val grid = PassabilityGrid.of(40, 40, emptyMap())
+        val sim = Simulation(null, grid)
+        val p = sim.addPlayer("P1", "Test", 0, 0, 0)
+        val lone = sim.spawn(
+            simTank("Lone", 100_000, null, ArmorStats.NONE, radiusMilli = 10_000),
+            p.id, 50_000, 200_000
+        )
+        lone.order = Order.MoveTo(200_000, 200_000)
+        sim.run(400)
+        Check.eq("crowd.loneExactArrival", 200_000L to 200_000L, lone.xMilli to lone.yMilli)
+        Check.eq("crowd.loneOrderDone", Order.Idle, lone.order)
+    }
+    // (e) ImmortalBody fixtures: an attacker ordered onto an immortal
+    // entity never fires at it (acquisition excludes it) and its
+    // health cannot move — the Dust Devil AngryMobNexus case.
+    run {
+        val gun = simWeapon(name = "Gun", type = "ARMOR_PIERCING", damageMilli = 50_000, delayTicks = 10)
+        val sim = Simulation()
+        val p1 = sim.addPlayer("P1", "Test", 0, 0, 0)
+        val p2 = sim.addPlayer("P2", "Test", 0, 0, 0)
+        val tank = sim.spawn(simTank("Tank", 100_000, gun, ArmorStats.NONE), p1.id, 0, 0)
+        val nexus = sim.spawn(
+            simTank("Nexus", 99_999_000, gun, ArmorStats.NONE).copy(immortal = true),
+            p2.id, 60_000, 0
+        )
+        tank.order = Order.AttackMoveTo(60_000, 0)
+        sim.run(600)
+        // The tank never fires AT the nexus (the nexus's own weapon
+        // may still shoot back — the assertion is about acquisition).
+        Check.eq(
+            "immortal.noShotsAtIt", 0,
+            sim.events.filterIsInstance<SimEvent.Fire>().count { it.targetId == nexus.id }
+        )
+        Check.eq(
+            "immortal.noDamageEvents", 0,
+            sim.events.filterIsInstance<SimEvent.Damage>().count { it.targetId == nexus.id }
+        )
+        Check.eq("immortal.hpIntact", 99_999_000L, nexus.healthMilli)
+        Check.isTrue("immortal.alive", nexus.alive)
+        Check.eq("immortal.notCountedAsArmy", 0, sim.combatUnitsOf(p2.id).size)
+    }
 }
 
 private fun testSimDynamicRepath() {
