@@ -111,6 +111,12 @@ class GameActivity : Activity(), GameInputListener {
     private var loopRunning = false
     private var loopThread: Thread? = null
 
+    // Phase 0 perf HUD: measured sim-step and snapshot durations
+    // (nanoTime around the actual phases on the loop thread),
+    // averaged over the last 30 samples; the HUD reads them.
+    val simStepRing = NanoRing(30)
+    val snapshotRing = NanoRing(30)
+
     // Slice 19: in-game audio. The feed + WAV player live on the
     // loop thread (the feed's single-thread contract); the music
     // player is UI-thread only. All three stay null when the
@@ -126,6 +132,10 @@ class GameActivity : Activity(), GameInputListener {
     private var audioMuted = false
     private var muteButton: Button? = null
 
+    /** Phase 0: set when an audio-drain failure disabled the audio layer for this match. */
+    @Volatile
+    private var audioDisabled = false
+
     private val hudHandler = Handler(Looper.getMainLooper())
     private var hudTick = 0
     private val hudRunnable = object : Runnable {
@@ -140,6 +150,8 @@ class GameActivity : Activity(), GameInputListener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Phase 0 crash trap: installed before anything else can throw.
+        CrashTrap.install(this)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val b = GameHolder.bundle
         if (b == null) {
@@ -300,7 +312,7 @@ class GameActivity : Activity(), GameInputListener {
         // Lazy join: the background audio load may land after the
         // match started — pick it up at the next drain instead of
         // playing the whole match silent.
-        if (audioFeed == null && GameAudioHolder.ready) setupAudio()
+        if (audioFeed == null && !audioDisabled && GameAudioHolder.ready) setupAudio()
         val feed = audioFeed ?: return
         val player = audioPlayer ?: return
         val clipBytes = GameAudioHolder.clipBytes ?: return
@@ -373,44 +385,89 @@ class GameActivity : Activity(), GameInputListener {
             val stepNs = 1_000_000_000L / session.ticksPerSecond
             var last = System.nanoTime()
             var acc = 0L
-            while (loopRunning) {
-                while (true) {
-                    val cmd = pendingCommands.poll() ?: break
-                    try {
-                        cmd()
-                    } catch (e: Exception) {
-                        // A bad UI command must never kill the match loop.
-                    }
-                }
-                val now = System.nanoTime()
-                acc += now - last
-                last = now
-                var stepped = false
-                while (acc >= stepNs && loopRunning) {
-                    session.step()
-                    acc -= stepNs
-                    stepped = true
-                    if (session.isOver) break
-                }
-                if (stepped) {
-                    latest = session.snapshot()
-                    drainAudio(session)
-                    if (session.isOver) {
-                        lastAction = when (session.outcome()) {
-                            GameSession.Outcome.HUMAN_WON -> "VICTORY — the GLA base is destroyed."
-                            GameSession.Outcome.AI_WON -> "DEFEAT — your base has fallen."
-                            GameSession.Outcome.DRAW -> "DRAW — both bases fell."
-                            GameSession.Outcome.TIMEOUT -> "TIME — the match hit its tick cap undecided."
-                            GameSession.Outcome.ONGOING -> lastAction
+            // Phase 0: the whole iteration is trapped. Before this, a
+            // throw out of session.step()/snapshot()/drainAudio killed
+            // this thread silently — the match froze or the screen
+            // died with no evidence anywhere ("sudden exits"). Now it
+            // lands in the crash report, the loop stops cleanly, and
+            // the HUD says where to find the report.
+            try {
+                while (loopRunning) {
+                    while (true) {
+                        val cmd = pendingCommands.poll() ?: break
+                        try {
+                            cmd()
+                        } catch (e: Exception) {
+                            // A bad UI command must never kill the match
+                            // loop — but it is no longer swallowed
+                            // silently: it joins the crash report's ring.
+                            CrashTrap.recordNonFatal(e, "game-loop UI command")
                         }
-                        loopRunning = false
+                    }
+                    val now = System.nanoTime()
+                    acc += now - last
+                    last = now
+                    var stepped = false
+                    var stepNanos = 0L
+                    while (acc >= stepNs && loopRunning) {
+                        val s0 = System.nanoTime()
+                        session.step()
+                        stepNanos += System.nanoTime() - s0
+                        acc -= stepNs
+                        stepped = true
+                        if (session.isOver) break
+                    }
+                    if (stepped) {
+                        simStepRing.add(stepNanos)
+                        val snap0 = System.nanoTime()
+                        val snap = session.snapshot()
+                        snapshotRing.add(System.nanoTime() - snap0)
+                        latest = snap
+                        // Phase 1: texture residency rides along, so a
+                        // crash report shows whether the texture cache
+                        // was anywhere near its budget when it died.
+                        val texR = glView.renderer
+                        CrashTrap.matchState =
+                            "tick=${snap.tick} entities=${snap.entities.size} outcome=${snap.outcome}" +
+                                " tex=${texR.textureResidentCount}/${texR.textureResidentBytes / (1024 * 1024)}MB" +
+                                " ev=${texR.textureEvictions}"
+                        // Audio is decoration: a failure there is
+                        // recorded and the audio layer is dropped —
+                        // it must never take the match down with it.
+                        try {
+                            drainAudio(session)
+                        } catch (e: Exception) {
+                            CrashTrap.recordNonFatal(e, "audio drain (audio disabled)")
+                            audioDisabled = true
+                            audioFeed = null
+                            try {
+                                audioPlayer?.release()
+                            } catch (_: Exception) {
+                            }
+                            audioPlayer = null
+                        }
+                        if (session.isOver) {
+                            lastAction = when (session.outcome()) {
+                                GameSession.Outcome.HUMAN_WON -> "VICTORY — the GLA base is destroyed."
+                                GameSession.Outcome.AI_WON -> "DEFEAT — your base has fallen."
+                                GameSession.Outcome.DRAW -> "DRAW — both bases fell."
+                                GameSession.Outcome.TIMEOUT -> "TIME — the match hit its tick cap undecided."
+                                GameSession.Outcome.ONGOING -> lastAction
+                            }
+                            loopRunning = false
+                        }
+                    }
+                    try {
+                        Thread.sleep(2)
+                    } catch (e: InterruptedException) {
+                        break
                     }
                 }
-                try {
-                    Thread.sleep(2)
-                } catch (e: InterruptedException) {
-                    break
-                }
+            } catch (t: Throwable) {
+                CrashTrap.recordFatal(t, "game loop thread")
+                CrashTrap.matchState = "loop died: ${t.javaClass.simpleName}: ${t.message}"
+                lastAction = "Match loop stopped by an error — reopen the app to see the crash report."
+                loopRunning = false
             }
         }.apply { isDaemon = true; start() }
     }
@@ -443,6 +500,9 @@ class GameActivity : Activity(), GameInputListener {
     }
 
     private val animStates = HashMap<Int, EntityAnim>()
+
+    /** Phase 0 hot-path fix: the alive-id scratch set, reused across plan rebuilds (GL thread only). */
+    private val aliveScratch = HashSet<Int>()
     private var lastPlanBuildNanos = 0L
     private var matchStartNanos = 0L
     private var planHasRigged = false
@@ -478,7 +538,9 @@ class GameActivity : Activity(), GameInputListener {
         val elapsedSec = (now - matchStartNanos) / 1e9
         val poses = ArrayList<UnitPose>(snap.entities.size * 2)
         var anyRigged = false
-        val aliveIds = HashSet<Int>()
+        // Was a fresh HashSet per rebuild (up to 30 Hz with rigged
+        // units on the field); the scratch set is cleared instead.
+        val aliveIds = aliveScratch.apply { clear() }
         for (ev in snap.entities) {
             if (ev.ownerId < 0) continue
             aliveIds += ev.id
@@ -1269,7 +1331,22 @@ class GameActivity : Activity(), GameInputListener {
         // Slice 14: the renderer's frame counters, small under the
         // match line — the device-side numbers builds are compared by.
         val stats = glView.renderer.frameStats.summary()
-        hudView.text = (if (lastAction.isEmpty()) base else "$base\n$lastAction") + "\n" + stats
+        // Phase 0: measured phase timings (nanoTime around the real
+        // phases, averaged over the last 30 samples) + the frame's
+        // batch/instance counts — the numbers that separate "sim is
+        // slow" from "render is slow" from "the frame pacing is off"
+        // on the device itself.
+        val r = glView.renderer
+        val perf = String.format(
+            java.util.Locale.US,
+            "frame %.1f ms · draw %.1f ms · sim %.2f ms · snap %.2f ms · draws %d · batches %d · inst %d" +
+                " · tex %d/%.0f MB ev %d",
+            r.frameIntervalRing.avgMs(), r.drawTimeRing.avgMs(),
+            simStepRing.avgMs(), snapshotRing.avgMs(),
+            r.frameStats.lastDrawCalls, r.lastBatches, r.lastInstances,
+            r.textureResidentCount, r.textureResidentBytes / 1048576.0, r.textureEvictions
+        )
+        hudView.text = (if (lastAction.isEmpty()) base else "$base\n$lastAction") + "\n" + stats + "\n" + perf
         if (snap.outcome != GameSession.Outcome.ONGOING) {
             infoView.text = when (snap.outcome) {
                 GameSession.Outcome.HUMAN_WON -> "🏆 VICTORY"

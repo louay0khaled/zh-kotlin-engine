@@ -133,7 +133,71 @@ class ZhRenderer : GLSurfaceView.Renderer {
     /** GL_TEXTURE_MAX_ANISOTROPY_EXT value to apply (0 = extension absent). */
     private var maxAniso = 0f
     private var whiteTexture = 0
-    private val textureCache = HashMap<RenderTexture, Int>()
+
+    // ------------------------------------------------------------ phase 1: bounded texture cache
+
+    /**
+     * Phase 1: one cached GL texture. [pixelBytes] is the base-level
+     * pixel footprint (width × height × 4) — the CPU IntArray the key
+     * holds, and the number the GPU allocation starts from (mipmaps
+     * add ≈ 1/3 on top). [lastUsedFrame] is the renderer frame stamp
+     * of the last bind/upload through [textureFor].
+     */
+    private class TextureEntry(val glId: Int, val pixelBytes: Long, var lastUsedFrame: Long)
+
+    /**
+     * The texture residency budget, in base-level pixel bytes.
+     *
+     * Justification from the shipped corpus (measured 2026-10-26 by
+     * censusing the DDS headers of Textures.big + TexturesZH.big:
+     * 7,112 DDS files, ~1.75 GB of base-level pixels in total, so
+     * residency must stay a small slice of the corpus): the modal
+     * texture is 256×256 = 256 KiB, the largest common class is
+     * 512×512 = 1 MiB, and the engine's baked terrain atlas is
+     * 1640×1640 ≈ 10.3 MiB. A 128 MiB budget therefore holds the
+     * atlas plus ~120 largest-class or ~500 modal textures — far
+     * above one frame's binds (the static batch groups + the visible
+     * templates' groups, dozens of draw calls) — while capping the
+     * pre-phase-1 behaviour, where the cache grew monotonically for
+     * the context's whole life and nothing ever called
+     * glDeleteTextures (the phase-0 audit's top OOM suspect: cycling
+     * viewer models or maps accumulated every texture ever shown).
+     */
+    private val textureCacheByteCap = 128L * 1024 * 1024
+
+    /** Access-ordered: iteration order is least-recently-used first. GL thread only. */
+    private val textureCache = LinkedHashMap<RenderTexture, TextureEntry>(64, 0.75f, true)
+    private var textureCacheBytes = 0L
+
+    /** Monotonic frame counter, bumped at the top of every draw; stamps texture uses. */
+    private var frameStamp = 0L
+
+    /**
+     * GL ids a live batch has BAKED IN: the current static batches'
+     * textures and every resident template group's textures. Those
+     * ids are stored in [Batch]/[TemplateGroup] at build time and
+     * are NOT re-resolved through [textureFor] per frame, so the
+     * frame stamp alone cannot prove them unused — evicting one
+     * would leave a live batch sampling a deleted texture. The set
+     * is recomputed whenever the static batches are rebuilt or a
+     * template batch lands (both rare, GL-thread events).
+     */
+    private val pinnedTextureIds = HashSet<Int>()
+
+    /** Textures evicted by the budget since this renderer was created (HUD + crash state). */
+    @Volatile
+    var textureEvictions: Int = 0
+        private set
+
+    /** Textures currently resident in the cache (HUD + crash state). */
+    @Volatile
+    var textureResidentCount: Int = 0
+        private set
+
+    /** Base-level pixel bytes currently resident in the cache (HUD + crash state). */
+    @Volatile
+    var textureResidentBytes: Long = 0L
+        private set
     private var builtFor: RenderPacket? = null
     private var staticBatches: List<Batch> = emptyList()
     private var dynamicVao = 0
@@ -157,7 +221,17 @@ class ZhRenderer : GLSurfaceView.Renderer {
         val groups: List<TemplateGroup>,
         val instanceVbo: Int,
         var instanceCapacity: Int
-    )
+    ) {
+        /**
+         * Phase 0 hot-path fix: the reusable direct buffer this
+         * batch's packed instances are staged through. Before, every
+         * batch on every frame allocated a fresh direct ByteBuffer
+         * (a native allocation + GC pressure at 60 Hz × batches).
+         * Grow-only: reallocated only when a frame needs more room.
+         */
+        var stagingBuffer: FloatBuffer? = null
+        var stagingFloats: Int = 0
+    }
 
     private class TemplateGroup(
         val textureGl: Int, val vao: Int, val vertexCount: Int,
@@ -176,8 +250,15 @@ class ZhRenderer : GLSurfaceView.Renderer {
         var drawCalls = 0
         var uploadCalls = 0
         var uploadBytes = 0L
+
+        /** Phase 0 HUD: non-empty unit batches drawn this frame. */
+        var batches = 0
+
+        /** Phase 0 HUD: unit instances drawn this frame. */
+        var instances = 0
         fun reset() {
             triangles = 0; drawCalls = 0; uploadCalls = 0; uploadBytes = 0L
+            batches = 0; instances = 0
         }
         fun uploaded(bytes: Int) {
             uploadCalls++
@@ -187,7 +268,39 @@ class ZhRenderer : GLSurfaceView.Renderer {
 
     private val frameCounters = FrameCounters()
 
+    // ------------------------------------------------------------ phase 0: perf HUD timings
+
+    /** Frame interval (start-to-start), averaged over the last 30 frames. GL thread writes. */
+    val frameIntervalRing = NanoRing(30)
+
+    /** onDrawFrame body duration, averaged over the last 30 frames. GL thread writes. */
+    val drawTimeRing = NanoRing(30)
+
+    /** Unit batches drawn by the most recent frame (0 on the viewer paths). */
+    @Volatile
+    var lastBatches: Int = 0
+        private set
+
+    /** Unit instances drawn by the most recent frame. */
+    @Volatile
+    var lastInstances: Int = 0
+        private set
+
+    private var lastFrameStartNanos = 0L
+
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        // Phase 0: a shader/GL failure here used to kill the GL
+        // thread silently (a "sudden exit"). Record it, then let it
+        // propagate exactly as before.
+        try {
+            onSurfaceCreatedInner()
+        } catch (t: Throwable) {
+            CrashTrap.recordFatal(t, "GL onSurfaceCreated")
+            throw t
+        }
+    }
+
+    private fun onSurfaceCreatedInner() {
         GLES30.glClearColor(0.066f, 0.078f, 0.102f, 1f) // SoftwareRenderer.DEFAULT_BACKGROUND
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
         GLES30.glDisable(GLES30.GL_CULL_FACE) // the software renderer is two-sided; match it
@@ -211,7 +324,13 @@ class ZhRenderer : GLSurfaceView.Renderer {
         uInstLightDir = GLES30.glGetUniformLocation(instProgram, "uLightDir")
         uInstAlphaCutoff = GLES30.glGetUniformLocation(instProgram, "uAlphaCutoff")
         whiteTexture = uploadTexture(1, 1, intArrayOf(0xFFFFFFFF.toInt()))
+        // The old context is dead: its texture ids are gone with it,
+        // so this is bookkeeping only (no glDeleteTextures against a
+        // fresh context), exactly like the batch clears below.
         textureCache.clear()
+        textureCacheBytes = 0L
+        pinnedTextureIds.clear()
+        publishTextureStats()
         staticBatches = emptyList()
         builtFor = null
         // A fresh GL context invalidates every template batch handle.
@@ -234,10 +353,30 @@ class ZhRenderer : GLSurfaceView.Renderer {
     }
 
     override fun onDrawFrame(gl: GL10?) {
+        // Phase 0: measure the real frame interval + draw duration
+        // (nanoTime around the actual phases), and trap any failure
+        // into the crash report before it kills the GL thread.
+        val frameStart = System.nanoTime()
+        if (lastFrameStartNanos != 0L) frameIntervalRing.add(frameStart - lastFrameStartNanos)
+        lastFrameStartNanos = frameStart
+        try {
+            drawFrameInner()
+        } catch (t: Throwable) {
+            CrashTrap.recordFatal(t, "GL onDrawFrame")
+            throw t
+        } finally {
+            drawTimeRing.add(System.nanoTime() - frameStart)
+        }
+    }
+
+    private fun drawFrameInner() {
         frameCounters.reset()
+        frameStamp++
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
         val p = packet
         if (p == null) {
+            lastBatches = 0
+            lastInstances = 0
             frameStats.onFrame(System.nanoTime(), 0, 0, 0, 0)
             return
         }
@@ -248,6 +387,10 @@ class ZhRenderer : GLSurfaceView.Renderer {
             deleteBatches(staticBatches)
             staticBatches = buildBatches(p.staticTris)
             builtFor = p
+            // The new batches baked their texture ids in; the old
+            // packet's ids stop being pinned here (its batches were
+            // just deleted above).
+            refreshTexturePins()
         }
         val mvp = computeMvp(currentAspect)
 
@@ -292,6 +435,8 @@ class ZhRenderer : GLSurfaceView.Renderer {
         // from, whatever the last material group set.
         GLES30.glDisable(GLES30.GL_BLEND)
         GLES30.glDepthMask(true)
+        lastBatches = frameCounters.batches
+        lastInstances = frameCounters.instances
         frameStats.onFrame(
             System.nanoTime(),
             frameCounters.triangles, frameCounters.drawCalls,
@@ -410,10 +555,22 @@ class ZhRenderer : GLSurfaceView.Renderer {
 
     private var currentAspect: Float = 1f
 
+    /**
+     * Phase 0 hot-path fix: computeMvp used to allocate three fresh
+     * FloatArray(16) per call — and it runs once per drawn frame AND
+     * once per entity in a box-select hit test (projectToScreen).
+     * The scratch arrays are now thread-local (the GL thread and the
+     * UI thread both call in) and the RESULT is a fresh array only
+     * where callers retain it; the frame path uses [mvpScratch].
+     */
+    private val mvpScratch = ThreadLocal.withInitial { FloatArray(16) }
+    private val projScratch = ThreadLocal.withInitial { FloatArray(16) }
+    private val viewScratch = ThreadLocal.withInitial { FloatArray(16) }
+
     private fun computeMvp(aspectIn: Float): FloatArray {
         val aspect = if (aspectIn <= 0f) 1f else aspectIn
         currentAspect = aspect
-        val proj = FloatArray(16)
+        val proj = projScratch.get()
         val near = max(0.1f, distance * 0.002f)
         val far = distance + maxDistance * 2f + 1000f
         Matrix.perspectiveM(proj, 0, 40f, aspect, near, far)
@@ -422,9 +579,9 @@ class ZhRenderer : GLSurfaceView.Renderer {
         val ex = targetX + (distance * cos(el) * cos(az)).toFloat()
         val ey = targetY + (distance * cos(el) * sin(az)).toFloat()
         val ez = targetZ + (distance * sin(el)).toFloat()
-        val view = FloatArray(16)
+        val view = viewScratch.get()
         Matrix.setLookAtM(view, 0, ex, ey, ez, targetX, targetY, targetZ, 0f, 0f, 1f)
-        val mvp = FloatArray(16)
+        val mvp = mvpScratch.get()
         Matrix.multiplyMM(mvp, 0, proj, 0, view, 0)
         return mvp
     }
@@ -528,8 +685,24 @@ class ZhRenderer : GLSurfaceView.Renderer {
         for (batch in batches) {
             if (batch.instances.isEmpty()) continue
             val tb = templateBatches[batch.templateKey] ?: continue
+            frameCounters.batches++
+            frameCounters.instances += batch.instances.size
             val packed = InstanceBatchPlanner.packInstances(batch)
-            val data = directFloatBuffer(packed)
+            // Phase 0 hot-path fix: stage through the batch's own
+            // grow-only direct buffer instead of allocating a new
+            // one per batch per frame.
+            var data = tb.stagingBuffer
+            if (data == null || tb.stagingFloats < packed.size) {
+                data = directFloatBufferAlloc(packed.size)
+                tb.stagingBuffer = data
+                tb.stagingFloats = packed.size
+                data.put(packed)
+                data.flip()
+            } else {
+                data.clear()
+                data.put(packed)
+                data.flip()
+            }
             val bytes = packed.size * 4
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, tb.instanceVbo)
             if (batch.instances.size > tb.instanceCapacity) {
@@ -577,7 +750,12 @@ class ZhRenderer : GLSurfaceView.Renderer {
         val data = resolver(key)
         val built = data?.let { buildTemplateBatch(it) }
         templateBatches[key] = built
-        if (built != null) uploadedGeometryKeys += key
+        if (built != null) {
+            uploadedGeometryKeys += key
+            // The new groups' texture ids are baked into the batch —
+            // pin them against texture eviction for its whole life.
+            refreshTexturePins()
+        }
         return built
     }
 
@@ -631,17 +809,25 @@ class ZhRenderer : GLSurfaceView.Renderer {
     }
 
     private fun directFloatBuffer(data: FloatArray): FloatBuffer {
-        val buf = ByteBuffer.allocateDirect(data.size * 4)
-            .order(ByteOrder.nativeOrder()).asFloatBuffer()
+        val buf = directFloatBufferAlloc(data.size)
         buf.put(data)
         buf.flip()
         return buf
     }
 
+    /** One direct FloatBuffer with room for [floats] floats (position 0, limit = capacity). */
+    private fun directFloatBufferAlloc(floats: Int): FloatBuffer =
+        ByteBuffer.allocateDirect(floats * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer()
+
     /** Interleaved vertex layout: pos(3) normal(3) uv(2) colorRGB(3) = 11 floats. */
     private fun interleave(tris: List<RenderTri>): FloatBuffer {
         val buf = ByteBuffer.allocateDirect(tris.size * 3 * 11 * 4)
             .order(ByteOrder.nativeOrder()).asFloatBuffer()
+        // Phase 0 hot-path fix: the per-vertex writes are unrolled —
+        // the old body allocated two 3-element arrays (arrayOf of the
+        // positions and normals) for EVERY triangle, including the
+        // per-frame dynamic path.
         for (t in tris) {
             val uv = t.uv
             val textured = t.texture != null && uv != null
@@ -649,18 +835,18 @@ class ZhRenderer : GLSurfaceView.Renderer {
             val r = ((color shr 16) and 0xFF) / 255f
             val g = ((color shr 8) and 0xFF) / 255f
             val b = (color and 0xFF) / 255f
-            val ps = arrayOf(t.p0, t.p1, t.p2)
-            val ns = arrayOf(t.n0, t.n1, t.n2)
-            for (k in 0 until 3) {
-                buf.put(ps[k].x); buf.put(ps[k].y); buf.put(ps[k].z)
-                buf.put(ns[k].x); buf.put(ns[k].y); buf.put(ns[k].z)
-                if (textured) {
-                    buf.put(uv[k * 2]); buf.put(uv[k * 2 + 1])
-                } else {
-                    buf.put(0f); buf.put(0f)
-                }
-                buf.put(r); buf.put(g); buf.put(b)
-            }
+            buf.put(t.p0.x); buf.put(t.p0.y); buf.put(t.p0.z)
+            buf.put(t.n0.x); buf.put(t.n0.y); buf.put(t.n0.z)
+            if (textured) { buf.put(uv[0]); buf.put(uv[1]) } else { buf.put(0f); buf.put(0f) }
+            buf.put(r); buf.put(g); buf.put(b)
+            buf.put(t.p1.x); buf.put(t.p1.y); buf.put(t.p1.z)
+            buf.put(t.n1.x); buf.put(t.n1.y); buf.put(t.n1.z)
+            if (textured) { buf.put(uv[2]); buf.put(uv[3]) } else { buf.put(0f); buf.put(0f) }
+            buf.put(r); buf.put(g); buf.put(b)
+            buf.put(t.p2.x); buf.put(t.p2.y); buf.put(t.p2.z)
+            buf.put(t.n2.x); buf.put(t.n2.y); buf.put(t.n2.z)
+            if (textured) { buf.put(uv[4]); buf.put(uv[5]) } else { buf.put(0f); buf.put(0f) }
+            buf.put(r); buf.put(g); buf.put(b)
         }
         buf.flip()
         return buf
@@ -678,8 +864,78 @@ class ZhRenderer : GLSurfaceView.Renderer {
         GLES30.glVertexAttribPointer(3, 3, GLES30.GL_FLOAT, false, stride, 8 * 4)
     }
 
-    private fun textureFor(tex: RenderTexture): Int =
-        textureCache.getOrPut(tex) { uploadTexture(tex.width, tex.height, tex.argb) }
+    /**
+     * Phase 1: resolve a texture to its GL id, uploading on first
+     * use, under the bounded LRU cache. Every call — hit or upload —
+     * stamps the entry with the current frame, so anything a batch
+     * binds this frame is provably in use. An upload that pushes
+     * residency over [textureCacheByteCap] triggers an eviction
+     * sweep. GL thread only, like every caller.
+     */
+    private fun textureFor(tex: RenderTexture): Int {
+        val hit = textureCache[tex]
+        if (hit != null) {
+            hit.lastUsedFrame = frameStamp
+            return hit.glId
+        }
+        val glId = uploadTexture(tex.width, tex.height, tex.argb)
+        val bytes = tex.width.toLong() * tex.height.toLong() * 4L
+        textureCache[tex] = TextureEntry(glId, bytes, frameStamp)
+        textureCacheBytes += bytes
+        evictTexturesOverBudget()
+        publishTextureStats()
+        return glId
+    }
+
+    /**
+     * Recompute [pinnedTextureIds] from the live batches: the static
+     * scene's textures plus every resident template group's. Called
+     * when the static batches are rebuilt and when a template batch
+     * lands — the only two events that change what is baked in.
+     */
+    private fun refreshTexturePins() {
+        pinnedTextureIds.clear()
+        for (b in staticBatches) pinnedTextureIds += b.textureGl
+        for (tb in templateBatches.values) {
+            if (tb != null) for (g in tb.groups) pinnedTextureIds += g.textureGl
+        }
+    }
+
+    /**
+     * Evict least-recently-used textures until residency fits the
+     * budget (or nothing evictable remains — residency may stay over
+     * budget when everything left is pinned or in use this frame;
+     * that is required residency, not leakage). An entry is
+     * evictable only when BOTH hold:
+     *  - its id is not baked into a live batch ([pinnedTextureIds]);
+     *  - it was not used in the current frame (stamp check) — so a
+     *    sweep can never delete a texture a batch of THIS frame has
+     *    bound or is about to bind.
+     * Eviction deletes the GL texture and drops the cache's strong
+     * reference to the key, which is what held the CPU pixel array.
+     * If the texture is needed again later it simply re-uploads from
+     * the (library-cached) pixels.
+     */
+    private fun evictTexturesOverBudget() {
+        if (textureCacheBytes <= textureCacheByteCap) return
+        val ids = IntArray(1)
+        val it = textureCache.entries.iterator()
+        while (it.hasNext() && textureCacheBytes > textureCacheByteCap) {
+            val entry = it.next().value
+            if (entry.glId in pinnedTextureIds) continue
+            if (entry.lastUsedFrame >= frameStamp) continue
+            ids[0] = entry.glId
+            GLES30.glDeleteTextures(1, ids, 0)
+            textureCacheBytes -= entry.pixelBytes
+            textureEvictions++
+            it.remove()
+        }
+    }
+
+    private fun publishTextureStats() {
+        textureResidentCount = textureCache.size
+        textureResidentBytes = textureCacheBytes
+    }
 
     private fun uploadTexture(width: Int, height: Int, argb: IntArray): Int {
         val bytes = ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.nativeOrder())

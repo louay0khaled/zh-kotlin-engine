@@ -11,10 +11,13 @@ import android.os.Environment
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import zhe.audio.ArchiveIndex
 import zhe.audio.AudioCue
 import zhe.audio.AudioData
@@ -22,6 +25,7 @@ import zhe.audio.AudioResolver
 import zhe.big.BigSource
 import zhe.game.FactionKit
 import zhe.game.Factions
+import zhe.gui.MenuControl
 import zhe.map.MapCensus
 import zhe.map.MapInfo
 import zhe.render3d.SceneCache
@@ -115,8 +119,29 @@ class MainActivity : Activity() {
     private var pendingSafFolder = WHICH_ZH
     private var loadReport: String = ""
 
+    // ------------------------------------------------------------ original GUI (slice 23)
+
+    /** Container holding the shell; the original-menu view overlays it full-screen. */
+    private lateinit var shellContainer: FrameLayout
+
+    /** The original-menu assets (models + texture/string layers), built on the load thread. */
+    @Volatile
+    private var menuAssets: GuiMenuAssets? = null
+    private var menuView: GuiMenuView? = null
+
+    /** The menu is the front screen once per data load — later visits use the shell button. */
+    private var menuShownOnce = false
+
+    /** Set by the menu's START: when the pending load lands, go straight into the match. */
+    @Volatile
+    private var autoPlayAfterLoad = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Phase 0 crash trap: installed before anything else can
+        // throw, so even a failure inside this very onCreate lands
+        // in zh-crash.txt instead of dying silently.
+        CrashTrap.install(this)
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
@@ -161,6 +186,12 @@ class MainActivity : Activity() {
         }
         root.addView(skirmishButton)
 
+        val menuButton = Button(this).apply {
+            text = "Original menu (Zero Hour GUI)"
+            setOnClickListener { showMenu() }
+        }
+        root.addView(menuButton)
+
         statusView = TextView(this).apply {
             textSize = 13f
             gravity = Gravity.START
@@ -174,8 +205,14 @@ class MainActivity : Activity() {
             glView,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         )
-        setContentView(root)
+        // Slice 23: the shell lives in a container so the original
+        // menu can overlay it full-screen (and Back returns here).
+        val container = FrameLayout(this)
+        container.addView(root)
+        shellContainer = container
+        setContentView(container)
         refreshBatteryButton()
+        showStoredCrashReportIfAny()
 
         if (hasAllFilesAccess() || zhUri() != null || classicUri() != null) {
             reloadData()
@@ -185,6 +222,30 @@ class MainActivity : Activity() {
                     "Tap “Zero Hour folder” and grant file access (or pick the folder holding the game's .big archives)."
             )
         }
+    }
+
+    /**
+     * Phase 0: if the previous run died (or a trapped thread
+     * recorded a fatal error), its report is the first thing on
+     * screen at the next launch — full text in a scrollable,
+     * selectable view so it can be photographed or copied, plus a
+     * clear action once it has been read.
+     */
+    private fun showStoredCrashReportIfAny() {
+        val report = CrashTrap.readReport(this) ?: return
+        val text = TextView(this).apply {
+            text = report
+            textSize = 11f
+            setPadding(24, 16, 24, 16)
+            setTextIsSelectable(true)
+        }
+        val scroll = android.widget.ScrollView(this).apply { addView(text) }
+        AlertDialog.Builder(this)
+            .setTitle("Crash report from the previous run")
+            .setView(scroll)
+            .setPositiveButton("Clear report") { _, _ -> CrashTrap.clearReport(this) }
+            .setNegativeButton("Keep", null)
+            .show()
     }
 
     override fun onResume() {
@@ -620,6 +681,157 @@ class MainActivity : Activity() {
             .show()
     }
 
+    // ------------------------------------------------------------ original GUI screens (slice 23)
+
+    /**
+     * Show the original main menu as the front screen. The view is
+     * created once from [menuAssets] and reused; the shell (folders,
+     * status, GL view) stays underneath, one Back-press away.
+     */
+    private fun showMenu() {
+        val assets = menuAssets
+        if (assets == null) {
+            statusView.text = "The original menu is not available yet — it is built during the game-data load (see the load report). Pick the game folders first if you have not."
+            return
+        }
+        val view = menuView ?: GuiMenuView(this, assets).also { v ->
+            v.onControlTap = { c -> onMenuControlTap(c) }
+            menuView = v
+            shellContainer.addView(
+                v,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
+        view.showScreen(GuiMenuView.Screen.MAIN)
+        view.showPanel(GuiMenuView.PANEL_MAIN)
+        refreshMenuChrome()
+        view.visibility = View.VISIBLE
+        view.bringToFront()
+    }
+
+    private fun hideMenu() {
+        menuView?.visibility = View.GONE
+    }
+
+    @Deprecated("Shell navigation; the menu overlay consumes Back first.")
+    override fun onBackPressed() {
+        if (menuView?.visibility == View.VISIBLE) {
+            hideMenu()
+            return
+        }
+        @Suppress("DEPRECATION")
+        super.onBackPressed()
+    }
+
+    /**
+     * The wiring table, applied to the view: which controls are live
+     * on the current screen (everything else interactive renders in
+     * its disabled look and swallows taps), plus the dynamic labels —
+     * the faction picks and the chosen map, drawn into the original
+     * combo/entry controls. The picks are the SAME state the slice-18
+     * setup dialog edits ([skirmishHumanId], [skirmishEnemyId],
+     * [skirmishMapEntry]) and START launches the same [SkirmishChoice].
+     */
+    private fun refreshMenuChrome() {
+        val view = menuView ?: return
+        when (view.screen) {
+            GuiMenuView.Screen.MAIN -> {
+                view.liveControls = setOf(
+                    "ButtonSinglePlayer", "ButtonMultiplayer", "ButtonLoadReplay",
+                    "ButtonSingleBack", "ButtonMultiBack", "ButtonLoadReplayBack",
+                    "ButtonDiffBack", "ButtonSkirmish", "ButtonExit"
+                )
+                view.textOverrides = emptyMap()
+            }
+            GuiMenuView.Screen.SKIRMISH -> {
+                val maps = skirmishMaps
+                view.liveControls = setOfNotNull(
+                    "ButtonBack",
+                    "ComboBoxPlayerTemplate0", "ComboBoxPlayerTemplate1",
+                    if (maps != null) "ButtonSelectMap" else null,
+                    if (maps != null) "ButtonStart" else null
+                )
+                val humanLabel = Factions.byId(skirmishHumanId)?.label ?: skirmishHumanId
+                val enemyLabel = Factions.byId(skirmishEnemyId)?.label ?: skirmishEnemyId
+                val entry = skirmishMapEntry ?: maps?.firstOrNull()?.entryName
+                val mapLabel = maps?.firstOrNull { it.entryName == entry }?.displayName
+                view.textOverrides = buildMap {
+                    put("ComboBoxPlayerTemplate0", humanLabel)
+                    put("ComboBoxPlayerTemplate1", enemyLabel)
+                    if (mapLabel != null) put("TextEntryMapDisplay", mapLabel)
+                }
+            }
+        }
+        view.invalidate()
+    }
+
+    private fun onMenuControlTap(c: MenuControl) {
+        val view = menuView ?: return
+        when (c.controlName) {
+            // Main-menu panel navigation (the original shell flow).
+            "ButtonSinglePlayer" -> { view.showPanel(GuiMenuView.PANEL_SINGLE); refreshMenuChrome() }
+            "ButtonMultiplayer" -> { view.showPanel(GuiMenuView.PANEL_MULTI); refreshMenuChrome() }
+            "ButtonLoadReplay" -> { view.showPanel(GuiMenuView.PANEL_REPLAY); refreshMenuChrome() }
+            "ButtonSingleBack", "ButtonMultiBack", "ButtonLoadReplayBack", "ButtonDiffBack" -> {
+                view.showPanel(GuiMenuView.PANEL_MAIN); refreshMenuChrome()
+            }
+            "ButtonExit" -> finish()
+            "ButtonSkirmish" -> { view.showScreen(GuiMenuView.Screen.SKIRMISH); refreshMenuChrome() }
+            // Skirmish screen.
+            "ButtonBack" -> { view.showScreen(GuiMenuView.Screen.MAIN); refreshMenuChrome() }
+            "ComboBoxPlayerTemplate0" -> pickMenuFaction(human = true)
+            "ComboBoxPlayerTemplate1" -> pickMenuFaction(human = false)
+            "ButtonSelectMap" -> pickMenuMap()
+            "ButtonStart" -> startMenuSkirmish()
+        }
+    }
+
+    /** The original combo's job, backed by the slice-18 faction kits. */
+    private fun pickMenuFaction(human: Boolean) {
+        AlertDialog.Builder(this)
+            .setTitle(if (human) "Your faction" else "Enemy faction")
+            .setItems(Factions.ALL.map { it.label }.toTypedArray()) { _, which ->
+                if (human) skirmishHumanId = Factions.ALL[which].id
+                else skirmishEnemyId = Factions.ALL[which].id
+                refreshMenuChrome()
+            }
+            .show()
+    }
+
+    /** The original SELECT MAP button, backed by the device map census. */
+    private fun pickMenuMap() {
+        val maps = skirmishMaps
+        if (maps == null) {
+            Toast.makeText(this, "Map census is still building — try again in a moment.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Map (skirmish maps only)")
+            .setItems(maps.map { "${it.displayName} (${it.startCount} players)" }.toTypedArray()) { _, which ->
+                skirmishMapEntry = maps[which].entryName
+                refreshMenuChrome()
+            }
+            .show()
+    }
+
+    /** START on the original skirmish screen: load the chosen setup, then straight into the match. */
+    private fun startMenuSkirmish() {
+        val maps = skirmishMaps
+        val entry = skirmishMapEntry ?: maps?.firstOrNull()?.entryName
+        if (entry == null) {
+            Toast.makeText(this, "Map census is still building — try again in a moment.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val humanKit = Factions.byId(skirmishHumanId) ?: Factions.AMERICA
+        val aiKit = Factions.byId(skirmishEnemyId) ?: Factions.GLA
+        hideMenu()
+        autoPlayAfterLoad = true
+        startLoad(SkirmishChoice(entry, humanKit, aiKit))
+    }
+
     private fun showSelfTestOnly(note: String) {
         val packet = EngineLoader.selfTestPacket()
         packets = listOf(packet)
@@ -669,6 +881,10 @@ class MainActivity : Activity() {
             val log: (String) -> Unit = { line ->
                 synchronized(lines) { lines += line }
                 lastLoadStep = line
+                // Phase 0: the crash trap carries the last loader
+                // step too — if the process dies mid-load, the
+                // report names the step it died in.
+                CrashTrap.lastStep = line
             }
             var loaded: List<RenderPacket> = emptyList()
             var game: GameBundle? = null
@@ -688,6 +904,19 @@ class MainActivity : Activity() {
                     // Slice 21: record the data layer for the setup dialog.
                     patchArchivePresent = source.bigNames().any {
                         it.equals(IniPatchLayer.ARCHIVE_BASENAME, ignoreCase = true)
+                    }
+                    // Slice 23: the original GUI's assets ride the same
+                    // load — models built once from the game's own
+                    // archives; failure degrades to "menu unavailable"
+                    // in the report, never to a failed match load.
+                    if (menuAssets == null) {
+                        menuAssets = try {
+                            GuiMenuAssets.build(source, log)
+                        } catch (e: Exception) {
+                            CrashTrap.recordNonFatal(e, "gui menu build")
+                            log("Original menu: FAILED — ${e.message}")
+                            null
+                        }
                     }
                     // Slice 13, "match first": ONE pass builds the shared
                     // pieces and derives both the playable bundle and the
@@ -726,6 +955,7 @@ class MainActivity : Activity() {
                     )
                 }
             } catch (e: Exception) {
+                CrashTrap.recordNonFatal(e, "main loader thread")
                 synchronized(lines) { lines += "Load failed: ${e.message}" }
             }
             GameHolder.bundle = game
@@ -738,6 +968,19 @@ class MainActivity : Activity() {
                 loadReport = report
                 playButton.isEnabled = game != null
                 applyCurrentPacket()
+                // Slice 23: a load the menu's START requested goes
+                // straight into the match; otherwise the original
+                // menu becomes the front screen the first time a data
+                // load lands (the shell stays one Back-press away).
+                if (autoPlayAfterLoad) {
+                    autoPlayAfterLoad = false
+                    if (game != null) {
+                        startActivity(Intent(this@MainActivity, GameActivity::class.java))
+                    }
+                } else if (menuAssets != null && !menuShownOnce) {
+                    menuShownOnce = true
+                    showMenu()
+                }
                 // Off the critical path: the van joins the View cycle
                 // whenever it lands (see startRadarVanLoad).
                 vanSource?.let { startRadarVanLoad(it, generation) }
@@ -769,6 +1012,7 @@ class MainActivity : Activity() {
             val van = try {
                 EngineLoader.loadRadarVan(source, vlog)
             } catch (e: Exception) {
+                CrashTrap.recordNonFatal(e, "radar van background load")
                 vlog("Radar Van: FAILED — ${e.message}")
                 null
             }
@@ -880,6 +1124,7 @@ class MainActivity : Activity() {
                     }
                 }
             } catch (e: Exception) {
+                CrashTrap.recordNonFatal(e, "audio background load")
                 alog("Audio: FAILED — ${e.message}")
             }
             runOnUiThread {

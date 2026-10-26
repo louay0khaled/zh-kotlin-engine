@@ -345,13 +345,49 @@ class GameBundle(
     /** Slice 18: the match subtitle the game screen shows (e.g. "China (you) vs GLA (AI) — from scratch"). */
     val matchDetail: String = "America (you) vs GLA (AI)"
 ) {
-    private val modelCache = HashMap<String, ModelRenderData?>()
+    /**
+     * Phase 1: LRU bounds for the two re-resolvable caches below.
+     * A match fields at most a few hundred distinct templates (the
+     * full template census is ~1,870), so these caps
+     * sit far above any real working set — they are runaway bounds,
+     * not working-set limits. [extractedCache] and [rigCache] are
+     * deliberately NOT capped: the pose composer reads them for
+     * every articulated entity on every frame (GameActivity's
+     * rigFor/model3dFor calls), so evicting them would re-decode W3D
+     * files on the per-frame path; they are bounded by the distinct
+     * templates one match actually fields, and the whole bundle is
+     * discarded when the match ends.
+     */
+    private val modelCacheCap = 256
+    private val partCacheCap = 512
+
+    /** Drop least-recently-used entries until [map] fits [cap] (the map must be access-ordered). */
+    private fun <K, V> evictDownTo(map: LinkedHashMap<K, V>, cap: Int) {
+        val it = map.entries.iterator()
+        while (map.size > cap && it.hasNext()) {
+            it.next()
+            it.remove()
+        }
+    }
+
+    /**
+     * Phase 1: access-ordered + capped (see [modelCacheCap]).
+     * Eviction is provably safe here: [resolveModel] is a pure
+     * rebuild from the archives and texture libraries, which the
+     * bundle retains for its whole lifetime; callers treat the data
+     * as read-only (bounds reads + GL uploads), and the rebuild
+     * resolves the SAME RenderTexture instances through
+     * TextureLibrary's name cache, so the GL texture cache stays
+     * coherent across a rebuild.
+     */
+    private val modelCache = LinkedHashMap<String, ModelRenderData?>(32, 0.75f, true)
 
     /** Model-space render data for a template, resolved once and cached (null when it has no renderable model). */
     fun modelFor(templateName: String): ModelRenderData? = synchronized(modelCache) {
         if (modelCache.containsKey(templateName)) return modelCache[templateName]
         val data = resolveModel(templateName)
         modelCache[templateName] = data
+        evictDownTo(modelCache, modelCacheCap)
         data
     }
 
@@ -367,6 +403,12 @@ class GameBundle(
     /** One extracted model file: its archive entry name, raw bytes (for the animation extractor) and decoded model. */
     private class ExtractedModel(val entryName: String, val bytes: ByteArray, val model: W3dModel)
 
+    /**
+     * Phase 1: deliberately uncapped (see [modelCacheCap] for the
+     * reasoning) — read on the per-frame pose path via [model3dFor],
+     * so eviction would re-decode W3D mid-match; bounded by the
+     * distinct templates the match fields and dropped with the bundle.
+     */
     private val extractedCache = HashMap<String, ExtractedModel?>()
 
     /**
@@ -399,6 +441,7 @@ class GameBundle(
     /** The extracted W3D model behind a template (slice-16 pose composition), or null. */
     fun model3dFor(templateName: String): W3dModel? = extractedModel(templateName)?.model
 
+    /** Phase 1: deliberately uncapped, same reasoning as [extractedCache] — read per frame via [rigFor]. */
     private val rigCache = HashMap<String, UnitRig?>()
 
     /** The template's animation rig (slice 16), built once and cached; null when it has no model. */
@@ -426,7 +469,14 @@ class GameBundle(
         return UnitRig.build(ex.model, clip)
     }
 
-    private val partCache = HashMap<String, ModelRenderData?>()
+    /**
+     * Phase 1: access-ordered + capped (see [partCacheCap]) on the
+     * same proof as [modelCache]: [buildPartData] is a pure rebuild
+     * from the retained rig + extracted model + libraries, and the
+     * GL side re-uploads from the rebuilt data exactly as it did on
+     * first resolve.
+     */
+    private val partCache = LinkedHashMap<String, ModelRenderData?>(32, 0.75f, true)
 
     /**
      * Geometry for one planner key: a plain template name resolves
@@ -442,6 +492,7 @@ class GameBundle(
             if (partCache.containsKey(key)) return partCache[key]
             val data = buildPartData(key.substring(0, hash), key.substring(hash + 1))
             partCache[key] = data
+            evictDownTo(partCache, partCacheCap)
             data
         }
     }

@@ -112,6 +112,19 @@ class AndroidAudioPlayer {
     @Volatile
     private var outputMuted = false
 
+    /**
+     * Phase 1: set when the writer thread died while it should have
+     * kept running. [play] becomes a no-op from then on — the match
+     * continues in silence instead of enqueueing voices into a mixer
+     * nobody drains — and the death itself is in CrashTrap's ring
+     * (the phase-0 audit found this thread could vanish silently:
+     * a failed AudioTrack.write just broke the loop, and any other
+     * exception killed the thread with no trace at all).
+     */
+    @Volatile
+    var audioDisabled: Boolean = false
+        private set
+
     private var writer: Thread? = null
 
     fun start() {
@@ -141,26 +154,43 @@ class AndroidAudioPlayer {
         running = true
         writer = Thread {
             val bytes = ByteArray(CHUNK_FRAMES * 2)
-            while (running) {
-                if (outputMuted) {
-                    try {
-                        Thread.sleep(40)
-                    } catch (e: InterruptedException) {
-                        break
+            var failure: Throwable? = null
+            try {
+                while (running) {
+                    if (outputMuted) {
+                        try {
+                            Thread.sleep(40)
+                        } catch (e: InterruptedException) {
+                            failure = e
+                            break
+                        }
+                        continue
                     }
-                    continue
-                }
-                val rendered = synchronized(mixer) { mixer.render(CHUNK_FRAMES) }
-                for (i in rendered.indices) {
-                    val v = rendered[i].toInt()
-                    bytes[i * 2] = (v and 0xFF).toByte()
-                    bytes[i * 2 + 1] = (v shr 8).toByte()
-                }
-                try {
+                    val rendered = synchronized(mixer) { mixer.render(CHUNK_FRAMES) }
+                    for (i in rendered.indices) {
+                        val v = rendered[i].toInt()
+                        bytes[i * 2] = (v and 0xFF).toByte()
+                        bytes[i * 2 + 1] = (v shr 8).toByte()
+                    }
+                    // A failed write used to break the loop silently;
+                    // it now propagates to the death check below.
                     t.write(bytes, 0, bytes.size)
-                } catch (e: Exception) {
-                    break
                 }
+            } catch (e: Throwable) {
+                failure = e
+            }
+            // Phase 1: the thread ended. [release] clears [running]
+            // BEFORE joining, so still running here means the writer
+            // died on its own — record it in CrashTrap's swallowed-
+            // error ring and disable audio for the rest of the match
+            // instead of vanishing silently.
+            if (running) {
+                running = false
+                audioDisabled = true
+                CrashTrap.recordNonFatal(
+                    failure ?: RuntimeException("audio writer thread exited unexpectedly"),
+                    "audio writer thread (audio disabled)"
+                )
             }
         }.apply { isDaemon = true; start() }
     }
@@ -171,7 +201,7 @@ class AndroidAudioPlayer {
      * on the match loop.
      */
     fun play(cue: AudioCue, bytesProvider: () -> ByteArray?) {
-        if (outputMuted) return
+        if (outputMuted || audioDisabled) return
         val key = "${cue.archive}:${cue.entry}"
         var audio = cache.get(key)
         if (audio == null) {
