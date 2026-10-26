@@ -49,6 +49,7 @@ android {
                 "../../src/main/kotlin/zhe/big",
                 "../../src/main/kotlin/zhe/dds",
                 "../../src/main/kotlin/zhe/game",
+                "../../src/main/kotlin/zhe/gui",
                 "../../src/main/kotlin/zhe/ini",
                 "../../src/main/kotlin/zhe/io",
                 "../../src/main/kotlin/zhe/map",
