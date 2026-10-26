@@ -18,6 +18,15 @@ android {
     buildTypes {
         getByName("debug") {
             // Default debug signing (AGP-generated) — sideload/testing only.
+            // R8 runs on the test build too (owner's order, 2026-10-26):
+            // shrinking + optimization for a leaner DEX. Names stay readable
+            // (-dontobfuscate in proguard-rules.pro) so the in-app crash trap
+            // keeps reporting real stack traces.
+            isMinifyEnabled = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
         }
         getByName("release") {
             isMinifyEnabled = false
