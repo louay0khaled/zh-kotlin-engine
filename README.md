@@ -2946,6 +2946,160 @@ layers audio, the same IniPatchLayer roles apply. Sub-faction
 slice 18, so several of the 12 typed template changes are visible
 in data but not fielded by the 1v1 base-faction matches.
 
+## Stage 4 — original GUI foundation: the .wnd parser (slice 22)
+
+The user's directive (2026-10-26): the app's interface must be Zero
+Hour's own — built from the game's GUI definition files, never from
+screenshots or generated mockups (two AI concept images were shown
+and explicitly discarded as implementation references). The real
+GUI lives in `WindowZH.big` — 80 entries, all text `.wnd` files —
+as window trees: `WINDOW … CHILD … ENDALLCHILDREN … END`, fields
+`KEY = value;` spanning lines (continuation lines end with `,`),
+per-state draw data (`ENABLEDDRAWDATA`, `DISABLEDDRAWDATA`,
+`HILITEDRAWDATA`, plus slider/listbox/combobox variants) as
+IMAGE/COLOR/BORDERCOLOR layer triples, and TEXT as string-table
+keys (`GUI:Start`).
+
+`zhe.gui.WndParser` (new package, additive — no sim/render code
+touched) parses a .wnd file into a `GuiFile`: header version,
+layout callbacks, and the root `GuiWindow` tree carrying type
+(11 control classes: USER, PUSHBUTTON, STATICTEXT, COMBOBOX,
+CHECKBOX, SCROLLLISTBOX, PROGRESSBAR, ENTRYFIELD, RADIOBUTTON,
+HORZSLIDER, VERTSLIDER), full + control name, SCREENRECT and
+creation resolution, STATUS/STYLE flag lists, TEXT key, font,
+header template, every *DRAWDATA state's ordered image layers with
+tint/border colors, parent links, and all raw fields preserved
+verbatim. Structure is strict (malformed or truncated input throws
+`FormatException` rather than returning a partial tree); field
+values are lenient (unknown types and fields kept raw, an
+unparsable rect yields null), so mod-authored files degrade
+field-by-field instead of failing whole.
+
+**Census** (`probe-src/GuiCensusProbe.kt`, wired into build.sh;
+full output `out/gui-census.txt`, extracted files in `out/gui/`):
+all 80 files parse — **1,670 windows** (STATICTEXT 539,
+PUSHBUTTON 425, USER 411, COMBOBOX 115, CHECKBOX 45,
+SCROLLLISTBOX 39, PROGRESSBAR 34, ENTRYFIELD 32, RADIOBUTTON 21,
+HORZSLIDER 8, VERTSLIDER 1), nesting to depth 6 below the root,
+241 parent windows. MainMenu.wnd: 63 windows, root
+`MainMenu.wnd:MainMenuParent` at 0,0–800,600 with 34 direct
+children. SkirmishGameOptionsMenu.wnd: 73 windows;
+ControlBar.wnd: 98.
+
+**Texture resolution** follows the game's own chain: .wnd IMAGE
+name → `MappedImage` definition in `Data\INI\MappedImages\*.INI`
+(1,321 distinct names, base Ini.big layered under ZH INIZH) →
+texture file across the layered archive indexes (WindowZH,
+TexturesZH, Textures, W3DZH). The corpus references **217 distinct
+image names** (the `NoImage` sentinel excluded). **144 of 217
+(66.4%) resolve fully** — 143 through the MappedImage chain, one
+(`MarketingScreen`) by direct texture-name match. Of the rest, 24
+are mapped but their texture file exists in no local archive
+(e.g. `MainMenuBackdrop → MainMenuBackdrop.tga`, the challenge
+sheets `SCGenChallengeSelect512_001.tga` — files this install does
+not carry), and 49 have no MappedImage definition in either INI
+layer at all: whole families of default-control art names
+(`PushButtonEnabled/Hilite/…`, `StaticText*`, the `ProgressBar*`
+and `VSlider*` frame pieces) referenced only from leaf draw data
+— the game evidently never loads them through the mapped-image
+path. No name was force-resolved; the census prints every
+reference with its status.
+
+Tests: +67 checks (1,664 total) — the verbatim retail
+BlankWindow.wnd and the verbatim Skirmish ButtonStart block
+(rect 94,513–268,549, `GUI:Start`, font Generals 15,
+Buttons-Left/Middle/Right layers) as fixtures, malformed-input
+robustness, and guarded full-corpus assertions over out/gui/.
+All six standing digests bit-identical (this slice reads no sim
+data): Sim `3e032d92…`, Game `9fb7aa9d…`, Build `efa2e3f3…`,
+Skirmish1 `38ab6615…`, Skirmish2 `93d2819e…`, Skirmish3
+`88a42b4e…`. Nothing consumes the trees yet — rendering the
+menus from them (in-app, and as a .big UI mod) is the next slice.
+
+## Stage 4 — original menus in the app: rendering the .wnd screens (slice 23)
+
+The app's front screen is now the game's own main menu, rendered
+from the parsed .wnd trees — no screenshots, no substitute art.
+Three engine additions (zhe.gui, additive):
+
+- **`GuiStringTable`** parses `Data\English\generals.csf` (found in
+  W3DEnglishZH.big; version 3, reversed chunk tags, string bytes
+  xor-0xFF-inverted UTF-16LE): **6,363 labels** (header declares
+  6,364; one label carries no string). `GUI:Start` -> "PLAY GAME",
+  `GUI:Faction` -> "Army". When no archive carries the table,
+  `GuiLabels` falls back to the key tail (`GUI:Start` -> "Start")
+  and the loader log says so.
+- **`MappedImages` + `GuiImageResolver`** make slice 22's chain
+  reusable, extended with the atlas geometry the probe did not
+  read: each definition's TextureWidth/Height and inclusive
+  `Coords` sub-rect, which the renderer crops (1,321 layered
+  definitions, base -> ZH).
+- **`GuiMenuModel`** flattens a tree into paint-order controls:
+  authored rect, HIDDEN/ENABLED/NOINPUT flags, resolved label,
+  TEXTCOLOR pair, and per-state layer lists with per-layer chain
+  resolutions. SCREENRECT is absolute **as authored** — the
+  corpus disproves parent-relative reading (EarthMap4 repeats its
+  MapBorder4 parent's rect 532,108–756,320 exactly; relative
+  reading would place it off the 800×600 surface).
+
+Android: `GuiMenuAssets` builds both models once during the data
+load; `GuiMenuView` (Canvas) letterboxes 800×600 to the screen,
+draws layers in tree order — texture where the chain resolves,
+the layer's own COLOR/BORDERCOLOR where it does not — and shows
+the main menu once the first data load lands (shell stays one
+Back-press away; a shell button reopens it). The five MapBorder*
+panels are alternative pages of one screen slot; exactly one is
+shown, following the original navigation (Single Player ->
+Skirmish page, Multiplayer page, Load/Replay page, Back). Panel
+membership runs through the EarthMap* container windows — the
+buttons are EarthMap's children, a nesting the census counts did
+not show.
+
+**Wired (live):** MainMenu — SinglePlayer / Multiplayer /
+LoadReplay panel switches, the three Back buttons, Skirmish
+(opens the skirmish screen), Exit (quits the app). Skirmish
+screen — ComboBoxPlayerTemplate0/1 (the slice-18 faction kits),
+ButtonSelectMap (the device 62-map census), ButtonStart (loads
+the chosen setup and goes straight into GameActivity, replacing
+the plain dialog flow for this path), ButtonBack. **Inert**
+(present per the layout, DISABLED look, taps do nothing): the
+campaign buttons (USA/GLA/China/Challenge), Network, Online,
+Replay, LoadGame, Options, Credits, the six faction RecentSave/
+LoadGame buttons, and on the skirmish screen the player-slot rows
+2–7 (templates/colors/teams/players), ComboBoxStartingCash,
+CheckboxLimitSuperweapons, SliderGameSpeed, the 8 map
+start-position buttons and the name entry field. HIDDEN controls
+(22 on MainMenu, ButtonReset/ButtonResetFPS on skirmish) are not
+drawn at all — the file's own initial state. The difficulty page
+(MapBorder4) is unreachable, as its only entries are the inert
+campaign buttons.
+
+Image resolution on the two rendered screens (GuiMenuProbe,
+`out/gui-menu-census.txt`): MainMenu **31/32** distinct refs —
+the one miss is `MainMenuBackdrop` (MAPPED_NO_TEXTURE: its .tga
+is in no local archive, exactly as slice 22 found; the backdrop
+renders as its authored COLOR layer, navy 0,0,128). Skirmish
+**43/43**. Text: MainMenu 31/31 labels from the CSF; skirmish
+22/24, the two exceptions being literal authored strings
+("Static Text", "Entry") that the game also renders literally.
+
+Crash/perf integration: assets build on the loader thread under
+CrashTrap; texture decode failures are recorded non-fatally and
+degrade to color layers; the whole menu is an overlay — the
+existing load path, self-test and folder pickers are untouched.
+
+Tests: +64 checks (1,728 total) — CSF synthetic round-trip +
+real-file labels, MappedImage fixtures verbatim from INIZH,
+resolver status matrix, and menu-model assertions over the real
+extracted screens (counts 63/73, panel parentage through
+EarthMap*, rects, HIDDEN flags, fallback vs table labels).
+All six standing digests bit-identical: Sim `3e032d92…`, Game
+`9fb7aa9d…`, Build `efa2e3f3…`, Skirmish1 `38ab6615…`,
+Skirmish2 `93d2819e…`, Skirmish3 `88a42b4e…`. Android compile
+clean (app sources + all 11 engine packages, incl. the gui
+srcDirs fix in build.gradle.kts — without it the CI APK would
+silently exclude the parser).
+
 ## Honest gaps — what is NOT parsed yet
 
 - **Terrain texture pixels**: the sampling pipeline is implemented
@@ -2969,8 +3123,13 @@ in data but not fielded by the 1v1 base-faction matches.
 - **.map field semantics still unpinned**: the HeightMapData area pairs
   beyond the playable extent, object header fields B and C, and the
   exact meaning of `declaredPropertyCount` (all kept raw in the model).
-- **.wnd window definitions** — 45 of them sit in the mod archive;
-  not parsed.
+- **.wnd window definitions** — the retail corpus is parsed and
+  censused (slice 22: all 80 WindowZH.big files, 1,670 windows);
+  the mod archive's 45 .wnd files are not censused yet. A renderer
+  consumes the trees since slice 23 (MainMenu +
+  SkirmishGameOptionsMenu in-app); the remaining screens (options,
+  map select as a rendered page, in-game ControlBar) and the .big
+  UI-mod packaging are still open.
 - **W3D depth**: geometry is now fully decoded and rendered
   (stage 4 slice 6: indices, normals, UVs, texture names, HIERARCHY
   pivots, HLOD/HMODEL placement — 96.3% of W3DZH.big's 37,735 meshes
