@@ -22,6 +22,13 @@ android {
             // shrinking + optimization for a leaner DEX. Names stay readable
             // (-dontobfuscate in proguard-rules.pro) so the in-app crash trap
             // keeps reporting real stack traces.
+            // Speed, not just size (owner's clarification, 2026-10-26): a
+            // debuggable build is run by the system in a slow, inspectable
+            // mode with no ahead-of-time compilation. R8's optimizer plus a
+            // non-debuggable profile is what made the signed StorePOS builds
+            // feel fast — so the test build drops debuggability too, keeping
+            // the debug name, signing and artifact path.
+            isDebuggable = false
             isMinifyEnabled = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
