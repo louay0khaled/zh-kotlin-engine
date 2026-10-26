@@ -113,6 +113,8 @@ fun runAllTests() {
     testSlice20()
     println("== COMMUNITY PATCH LAYER (stage 4 slice 21) ==")
     testPatchLayer()
+    println("== GUI .wnd PARSER (stage 4 slice 22: original GUI foundation) ==")
+    testGui()
     if (!Check.summary()) exitProcess(1)
 }
 
