@@ -25,6 +25,7 @@ import zhe.audio.AudioResolver
 import zhe.big.BigSource
 import zhe.game.FactionKit
 import zhe.game.Factions
+import zhe.game.ShellFlow
 import zhe.gui.MenuControl
 import zhe.map.MapCensus
 import zhe.map.MapInfo
@@ -63,6 +64,15 @@ import java.io.File
  * diagnose the device (slice-12 fix for build #26's "only the Radar
  * Van appears": the old one-line log was overwritten by the View
  * button the moment the user went looking for the missing scene).
+ *
+ * Slice 25: startup is shell-first (the phase plan is data —
+ * zhe.game.ShellFlow). Boot resolves the folders, builds the
+ * original menu's assets and shows the menu; nothing else. A match
+ * is built only when the user demands one (Play / the menu's
+ * START), and the map census only when a skirmish surface first
+ * opens. Before this slice, one thread built a whole match before
+ * the menu could appear — a ~300 s wait on the owner's device for a
+ * screen whose assets were ready in the first seconds.
  */
 class MainActivity : Activity() {
 
@@ -75,11 +85,13 @@ class MainActivity : Activity() {
     private var packets: List<RenderPacket> = emptyList()
 
     /**
-     * Slice 18: the skirmish setup state. The census is built once
-     * from the device's own MapsZH.big (background thread, cached to
-     * filesDir as TSV + a fingerprint sidecar); the setup dialog
-     * picks from it. [skirmishMaps] is null until the first build
-     * lands — tapping setup before then says so in the status.
+     * Slice 18: the skirmish setup state. The census is built from
+     * the device's own MapsZH.big (cached to filesDir as TSV + a
+     * fingerprint sidecar); the setup surfaces pick from it. Slice
+     * 25: the build is LAZY — [ensureCensus] runs it on a background
+     * thread the first time a skirmish surface opens, never at boot.
+     * [skirmishMaps] is null until the first build lands — tapping
+     * setup before then says so in the status.
      */
     @Volatile
     private var skirmishMaps: List<MapInfo>? = null
@@ -104,6 +116,27 @@ class MainActivity : Activity() {
     private var packetIndex = 0
     private var loadThread: Thread? = null
 
+    /** Slice 25: the shell-only boot thread (see [bootShell]) — never a match load. */
+    private var bootThread: Thread? = null
+
+    /** The layered archive source the boot resolved; on-demand match loads reuse it. */
+    @Volatile
+    private var bootedSource: ArchiveSource? = null
+
+    /** [sourceKeyOf] of the current boot's source; null when no source is booted. */
+    @Volatile
+    private var bootSourceKey: String? = null
+
+    /** The source key [menuAssets] were built from (null = not built for any source yet). */
+    private var menuAssetsKey: String? = null
+
+    /** Slice 25: the lazy census thread and the source key it is building / built for. */
+    private var censusThread: Thread? = null
+    private var censusRunningKey: String? = null
+
+    @Volatile
+    private var censusBuiltKey: String? = null
+
     /** Latest loader step, mirrored live to the status view while loading. */
     @Volatile
     private var lastLoadStep: String = ""
@@ -124,13 +157,13 @@ class MainActivity : Activity() {
     /** Container holding the shell; the original-menu view overlays it full-screen. */
     private lateinit var shellContainer: FrameLayout
 
-    /** The original-menu assets (models + texture/string layers), built on the load thread. */
+    /** The original-menu assets (models + texture/string layers), built on the boot thread. */
     @Volatile
     private var menuAssets: GuiMenuAssets? = null
     private var menuView: GuiMenuView? = null
 
-    /** The menu is the front screen once per data load — later visits use the shell button. */
-    private var menuShownOnce = false
+    /** The assets the current [menuView] was built from — a rebuild swaps the view. */
+    private var menuViewAssets: GuiMenuAssets? = null
 
     /** Set by the menu's START: when the pending load lands, go straight into the match. */
     @Volatile
@@ -169,6 +202,12 @@ class MainActivity : Activity() {
             setOnClickListener {
                 if (GameHolder.bundle != null) {
                     startActivity(Intent(this@MainActivity, GameActivity::class.java))
+                } else if (bootedSource != null) {
+                    // Slice 25: nothing is preloaded at boot — PLAY
+                    // is the demand that builds the quick match,
+                    // then goes straight in when it lands.
+                    autoPlayAfterLoad = true
+                    loadMatch(null)
                 }
             }
         }
@@ -553,7 +592,8 @@ class MainActivity : Activity() {
 
     /**
      * Build the map census from the device's own MapsZH.big (runs on
-     * the load thread): a cached TSV + fingerprint sidecar is reused
+     * the lazy census thread — see [ensureCensus]): a cached TSV +
+     * fingerprint sidecar is reused
      * when the archive is unchanged; otherwise every `.map` entry is
      * parsed through the real engine and the skirmish subset (maps
      * with >= 2 strict Player_N_Start waypoints) is kept for the
@@ -609,6 +649,9 @@ class MainActivity : Activity() {
     private fun onSkirmishSetup() {
         val maps = skirmishMaps
         if (maps == null) {
+            // Slice 25: opening this surface is what starts the lazy
+            // census — it never runs at boot.
+            ensureCensus()
             statusView.text = "Map census is still building in the background — wait for the “Map census: …” line in the status, then tap Skirmish setup again."
             return
         }
@@ -675,7 +718,7 @@ class MainActivity : Activity() {
                 val entry = skirmishMapEntry ?: maps.first().entryName
                 val humanKit = Factions.byId(skirmishHumanId) ?: Factions.AMERICA
                 val aiKit = Factions.byId(skirmishEnemyId) ?: Factions.GLA
-                startLoad(SkirmishChoice(entry, humanKit, aiKit))
+                loadMatch(SkirmishChoice(entry, humanKit, aiKit))
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -685,26 +728,35 @@ class MainActivity : Activity() {
 
     /**
      * Show the original main menu as the front screen. The view is
-     * created once from [menuAssets] and reused; the shell (folders,
-     * status, GL view) stays underneath, one Back-press away.
+     * created from [menuAssets] and reused while those assets live;
+     * when a boot rebuilt the assets (the source changed) the view
+     * is recreated from the new ones. The shell (folders, status, GL
+     * view) stays underneath, one Back-press away.
      */
     private fun showMenu() {
         val assets = menuAssets
         if (assets == null) {
-            statusView.text = "The original menu is not available yet — it is built during the game-data load (see the load report). Pick the game folders first if you have not."
+            statusView.text = "The original menu is not available — its build failed or found no WindowZH.big at boot (see the boot report). Pick the game folders first if you have not."
             return
         }
-        val view = menuView ?: GuiMenuView(this, assets).also { v ->
-            v.onControlTap = { c -> onMenuControlTap(c) }
-            menuView = v
-            shellContainer.addView(
-                v,
-                FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
+        val existing = menuView
+        val view: GuiMenuView = if (existing == null || menuViewAssets !== assets) {
+            existing?.let { shellContainer.removeView(it) }
+            GuiMenuView(this, assets).also { v ->
+                v.onControlTap = { c -> onMenuControlTap(c) }
+                shellContainer.addView(
+                    v,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
                 )
-            )
+            }
+        } else {
+            existing
         }
+        menuView = view
+        menuViewAssets = assets
         view.showScreen(GuiMenuView.Screen.MAIN)
         view.showPanel(GuiMenuView.PANEL_MAIN)
         refreshMenuChrome()
@@ -779,7 +831,13 @@ class MainActivity : Activity() {
                 view.showPanel(GuiMenuView.PANEL_MAIN); refreshMenuChrome()
             }
             "ButtonExit" -> finish()
-            "ButtonSkirmish" -> { view.showScreen(GuiMenuView.Screen.SKIRMISH); refreshMenuChrome() }
+            "ButtonSkirmish" -> {
+                // Slice 25: opening the skirmish screen is what
+                // starts the lazy map census — it never runs at boot.
+                ensureCensus()
+                view.showScreen(GuiMenuView.Screen.SKIRMISH)
+                refreshMenuChrome()
+            }
             // Skirmish screen.
             "ButtonBack" -> { view.showScreen(GuiMenuView.Screen.MAIN); refreshMenuChrome() }
             "ComboBoxPlayerTemplate0" -> pickMenuFaction(human = true)
@@ -822,6 +880,7 @@ class MainActivity : Activity() {
         val maps = skirmishMaps
         val entry = skirmishMapEntry ?: maps?.firstOrNull()?.entryName
         if (entry == null) {
+            ensureCensus()
             Toast.makeText(this, "Map census is still building — try again in a moment.", Toast.LENGTH_SHORT).show()
             return
         }
@@ -829,7 +888,7 @@ class MainActivity : Activity() {
         val aiKit = Factions.byId(skirmishEnemyId) ?: Factions.GLA
         hideMenu()
         autoPlayAfterLoad = true
-        startLoad(SkirmishChoice(entry, humanKit, aiKit))
+        loadMatch(SkirmishChoice(entry, humanKit, aiKit))
     }
 
     private fun showSelfTestOnly(note: String) {
@@ -841,41 +900,258 @@ class MainActivity : Activity() {
         applyCurrentPacket()
     }
 
-    private fun reloadData() = startLoad(null)
+    private fun reloadData() = bootShell()
+
+    /** Seconds since [t0], in the load report's one-decimal style. */
+    private fun secsSince(t0: Long): String =
+        String.format(java.util.Locale.US, "%.1f", (System.currentTimeMillis() - t0) / 1000.0)
 
     /**
-     * Slice 18: one load thread for both requests — [choice] null
-     * loads the quick pre-built Tundra match, a [SkirmishChoice]
-     * loads a from-scratch skirmish on the chosen map/factions. The
-     * map census is (re)built on the same thread whenever the game
-     * archives are reachable, so the setup dialog always offers the
-     * device's own maps.
+     * The live narration both background phases share (owner's device
+     * report 2026-10-24: a load sat on one line indefinitely with no
+     * way to tell which step it was in — every log line used to be
+     * buffered and rendered only at the very end). Now each step is
+     * mirrored to the status view as it happens via [lastLoadStep],
+     * and a 1-second heartbeat shows the elapsed time next to the
+     * current step, so a slow or stuck phase names itself on screen.
+     * [loadFinished] or a newer [loadGeneration] stops the chain.
      */
-    private fun startLoad(choice: SkirmishChoice?) {
-        if (loadThread?.isAlive == true) return
-        playButton.isEnabled = false
-        val extractDir = File(filesDir, "ini-extract")
-        // Live narration (owner's device report 2026-10-24: the load sat
-        // on "Loading game data…" indefinitely with no error and no way
-        // to tell which step it was in — every log line used to be
-        // buffered and rendered only at the very end). Now each step is
-        // mirrored to the status view as it happens, and a 1-second
-        // heartbeat shows the elapsed time next to the current step, so
-        // a slow or stuck phase names itself on screen.
+    private fun startNarration(label: String, generation: Int, startedAt: Long) {
         loadFinished = false
         lastLoadStep = "starting"
-        val generation = ++loadGeneration
-        val startedAt = System.currentTimeMillis()
-        statusView.text = "Loading game data… 0s — starting"
+        statusView.text = "$label 0s — starting"
         val heartbeat = object : Runnable {
             override fun run() {
                 if (loadFinished || generation != loadGeneration) return
                 val secs = (System.currentTimeMillis() - startedAt) / 1000
-                statusView.text = "Loading game data… ${secs}s — $lastLoadStep"
+                statusView.text = "$label ${secs}s — $lastLoadStep"
                 statusView.postDelayed(this, 1000)
             }
         }
         statusView.postDelayed(heartbeat, 1000)
+    }
+
+    /**
+     * Resolve the two game folders into the one layered archive
+     * surface (runs on a background thread): ZH first, the classic
+     * folder layered under it — the retail layering. Also records
+     * the Community Patch presence for the setup surfaces (slice 21).
+     * Returns null when neither folder is reachable, with the reason
+     * in the log.
+     */
+    private fun resolveLayeredSource(log: (String) -> Unit): ArchiveSource? {
+        val zh = folderSource(WHICH_ZH, log)
+        val classic = folderSource(WHICH_CLASSIC, log)
+        val source: ArchiveSource? = when {
+            zh != null && classic != null -> LayeredSource(zh, classic)
+            zh != null -> zh
+            classic != null -> classic
+            else -> null
+        }
+        if (source == null) {
+            log("No game folder available — pick the Zero Hour folder (the Classic folder adds the base-game archives).")
+        } else {
+            // Slice 21: record the data layer for the setup surfaces.
+            patchArchivePresent = source.bigNames().any {
+                it.equals(IniPatchLayer.ARCHIVE_BASENAME, ignoreCase = true)
+            }
+        }
+        return source
+    }
+
+    /**
+     * A change fingerprint for a resolved source: the persisted
+     * folder picks plus the resolved roots and the archive set. The
+     * boot compares it against the previous boot's to decide what a
+     * new data layer invalidates (menu assets, a loaded bundle, the
+     * map census) — an unchanged source rebuilds nothing.
+     */
+    private fun sourceKeyOf(source: ArchiveSource): String {
+        val names = try {
+            source.bigNames()
+        } catch (e: Exception) {
+            emptyList()
+        }
+        return listOf(
+            zhPath() ?: "", classicPath() ?: "", zhUri() ?: "", classicUri() ?: "",
+            hasAllFilesAccess().toString(), source.describe(),
+            names.size.toString(), names.hashCode().toString()
+        ).joinToString("|")
+    }
+
+    /** PLAY is live when a match is loaded OR one can be loaded on demand. */
+    private fun refreshPlayEnabled() {
+        playButton.isEnabled = GameHolder.bundle != null || bootedSource != null
+    }
+
+    /**
+     * Slice 25 — BOOT = SHELL ONLY, the old-port pattern. The owner's
+     * verdict on the pre-slice-25 builds: he will not wait ~300 s for
+     * a menu, "not even the first time" — yet the old single load
+     * thread built a WHOLE MATCH (template database, map parse,
+     * terrain bake, session) and only then showed the menu, whose
+     * assets had been ready since the first seconds. Boot now runs
+     * exactly the phases in [ShellFlow.bootPhases], iterated through
+     * an exhaustive when so the plan IS the code: resolve the folder
+     * sources, build the original menu's assets when the source
+     * changed, show the menu. NO match build, NO map census, NO
+     * default Tundra preload — a match loads only on demand
+     * ([loadMatch]), the census only on first use ([ensureCensus]).
+     *
+     * The per-phase timings land in the boot report behind a clear
+     * "Menu ready in Xs" total, so a pasted status shows what boot
+     * actually cost on the device.
+     */
+    private fun bootShell() {
+        if (bootThread?.isAlive == true || loadThread?.isAlive == true) return
+        playButton.isEnabled = false
+        val generation = ++loadGeneration
+        val startedAt = System.currentTimeMillis()
+        startNarration("Opening menu…", generation, startedAt)
+        bootThread = Thread {
+            val lines = mutableListOf<String>()
+            val log: (String) -> Unit = { line ->
+                synchronized(lines) { lines += line }
+                lastLoadStep = line
+                // Phase 0: the crash trap carries the last loader
+                // step too — if the process dies mid-boot, the
+                // report names the step it died in.
+                CrashTrap.lastStep = line
+            }
+            fun fmt(v: Double): String = String.format(java.util.Locale.US, "%.1f", v)
+            var source: ArchiveSource? = null
+            var sourceChanged = false
+            val phaseSecs = LinkedHashMap<ShellFlow.BootPhase, Double>()
+            try {
+                for (phase in ShellFlow.bootPhases) {
+                    val t0 = System.currentTimeMillis()
+                    when (phase) {
+                        ShellFlow.BootPhase.RESOLVE_SOURCES -> {
+                            source = resolveLayeredSource(log)
+                            val s = source
+                            if (s == null) {
+                                // The data layer is gone (folder
+                                // removed / access revoked): everything
+                                // derived from it goes with it.
+                                bootedSource = null
+                                bootSourceKey = null
+                                GameHolder.bundle = null
+                                skirmishMaps = null
+                                censusBuiltKey = null
+                            } else {
+                                val key = sourceKeyOf(s)
+                                sourceChanged = key != bootSourceKey
+                                bootSourceKey = key
+                                bootedSource = s
+                                if (sourceChanged) {
+                                    // A new data layer invalidates
+                                    // everything derived from the old
+                                    // one; the menu assets rebuild in
+                                    // the next phase, the census on
+                                    // first use, a match on demand.
+                                    GameHolder.bundle = null
+                                    skirmishMaps = null
+                                    censusBuiltKey = null
+                                }
+                            }
+                        }
+                        ShellFlow.BootPhase.MENU_ASSETS -> {
+                            val s = source
+                            if (s != null && (menuAssets == null || menuAssetsKey != bootSourceKey)) {
+                                // Slice 23: the original GUI's assets —
+                                // models built once from the game's own
+                                // archives; failure degrades to "menu
+                                // unavailable" in the report, never to
+                                // a failed boot.
+                                menuAssets = try {
+                                    GuiMenuAssets.build(s, log)
+                                } catch (e: Exception) {
+                                    CrashTrap.recordNonFatal(e, "gui menu build")
+                                    log("Original menu: FAILED — ${e.message}")
+                                    null
+                                }
+                                menuAssetsKey = bootSourceKey
+                            }
+                        }
+                        ShellFlow.BootPhase.SHOW_MENU -> {
+                            // Executed in the UI completion block
+                            // below — views live on the main thread.
+                            // The phase belongs to the plan so the
+                            // boot's contract (shell first, menu last)
+                            // is data the tests pin, not a habit.
+                        }
+                    }
+                    val secs = (System.currentTimeMillis() - t0) / 1000.0
+                    phaseSecs[phase] = secs
+                    if (phase != ShellFlow.BootPhase.SHOW_MENU) {
+                        log("Boot phase ${phase.name}: ${fmt(secs)}s")
+                    }
+                }
+                log(
+                    if (source != null) {
+                        "Menu ready in ${secsSince(startedAt)}s " +
+                            "(sources ${fmt(phaseSecs[ShellFlow.BootPhase.RESOLVE_SOURCES] ?: 0.0)}s, " +
+                            "menu assets ${fmt(phaseSecs[ShellFlow.BootPhase.MENU_ASSETS] ?: 0.0)}s)"
+                    } else {
+                        "Boot finished in ${secsSince(startedAt)}s — no game data (self-test only)"
+                    }
+                )
+            } catch (e: Exception) {
+                CrashTrap.recordNonFatal(e, "boot thread")
+                synchronized(lines) { lines += "Boot failed: ${e.message}" }
+            }
+            val report = synchronized(lines) { lines.joinToString("\n") }
+            val finalSource = source
+            val changed = sourceChanged
+            runOnUiThread {
+                if (generation != loadGeneration) return@runOnUiThread
+                loadFinished = true
+                loadReport = report
+                if (finalSource == null) {
+                    packets = listOf(EngineLoader.selfTestPacket())
+                    packetIndex = 0
+                    playButton.isEnabled = false
+                    applyCurrentPacket()
+                } else {
+                    if (changed || packets.isEmpty()) {
+                        // The shell's viewer starts on the self-test
+                        // packet; a match's scene packet replaces it
+                        // when a match is loaded on demand.
+                        packets = listOf(EngineLoader.selfTestPacket())
+                        packetIndex = 0
+                        applyCurrentPacket()
+                    } else {
+                        refreshStatusText()
+                    }
+                    refreshPlayEnabled()
+                    // ShellFlow.BootPhase.SHOW_MENU, on the main
+                    // thread: the original menu is the front screen
+                    // from here — the shell stays one Back-press away.
+                    if (menuAssets != null) showMenu()
+                }
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
+    /**
+     * Slice 25 — the ON-DEMAND match load, entered only from an
+     * explicit Play / START: [choice] null loads the quick pre-built
+     * Tundra match (the shell's Play button), a [SkirmishChoice]
+     * loads a from-scratch skirmish on the chosen map/factions (the
+     * original menu's START, the shell's setup dialog). This is the
+     * ONLY path that calls EngineLoader.loadMatch / loadSkirmish —
+     * the boot never does. The source is the one the boot resolved;
+     * if the boot never landed one, it is resolved here as a
+     * fallback. The Radar Van packet and the audio layer trail the
+     * match (slices 13/19) — behind the match phase, never the boot.
+     */
+    private fun loadMatch(choice: SkirmishChoice?) {
+        if (loadThread?.isAlive == true || bootThread?.isAlive == true) return
+        playButton.isEnabled = false
+        val extractDir = File(filesDir, "ini-extract")
+        val generation = ++loadGeneration
+        val startedAt = System.currentTimeMillis()
+        startNarration("Loading game data…", generation, startedAt)
         loadThread = Thread {
             val lines = mutableListOf<String>()
             val log: (String) -> Unit = { line ->
@@ -888,36 +1164,11 @@ class MainActivity : Activity() {
             }
             var loaded: List<RenderPacket> = emptyList()
             var game: GameBundle? = null
-            var vanSource: ArchiveSource? = null
+            var matchSource: ArchiveSource? = null
             try {
-                val zh = folderSource(WHICH_ZH, log)
-                val classic = folderSource(WHICH_CLASSIC, log)
-                val source: ArchiveSource? = when {
-                    zh != null && classic != null -> LayeredSource(zh, classic)
-                    zh != null -> zh
-                    classic != null -> classic
-                    else -> null
-                }
-                if (source == null) {
-                    log("No game folder available — pick the Zero Hour folder (the Classic folder adds the base-game archives).")
-                } else {
-                    // Slice 21: record the data layer for the setup dialog.
-                    patchArchivePresent = source.bigNames().any {
-                        it.equals(IniPatchLayer.ARCHIVE_BASENAME, ignoreCase = true)
-                    }
-                    // Slice 23: the original GUI's assets ride the same
-                    // load — models built once from the game's own
-                    // archives; failure degrades to "menu unavailable"
-                    // in the report, never to a failed match load.
-                    if (menuAssets == null) {
-                        menuAssets = try {
-                            GuiMenuAssets.build(source, log)
-                        } catch (e: Exception) {
-                            CrashTrap.recordNonFatal(e, "gui menu build")
-                            log("Original menu: FAILED — ${e.message}")
-                            null
-                        }
-                    }
+                val source = bootedSource ?: resolveLayeredSource(log)
+                if (source != null) {
+                    matchSource = source
                     // Slice 13, "match first": ONE pass builds the shared
                     // pieces and derives both the playable bundle and the
                     // map viewer packet (the static scene comes from
@@ -936,62 +1187,97 @@ class MainActivity : Activity() {
                     }
                     game = result.bundle
                     loaded = listOfNotNull(result.scenePacket)
-                    vanSource = source
-                    // Slice 18: the census rides along with the load.
-                    try {
-                        buildCensus(source, log)
-                    } catch (e: Exception) {
-                        log("Map census: FAILED — ${e.message}")
-                    }
-                    val totalSecs = String.format(
-                        java.util.Locale.US, "%.1f", (System.currentTimeMillis() - startedAt) / 1000.0
-                    )
                     log(
                         if (game != null) {
-                            "Ready to play in ${totalSecs}s (cache: ${if (result.cacheHit) "hit" else "miss"})"
+                            "Ready to play in ${secsSince(startedAt)}s (cache: ${if (result.cacheHit) "hit" else "miss"})"
                         } else {
-                            "Load finished in ${totalSecs}s — match unavailable (cache: ${if (result.cacheHit) "hit" else "miss"})"
+                            "Load finished in ${secsSince(startedAt)}s — match unavailable (cache: ${if (result.cacheHit) "hit" else "miss"})"
                         }
                     )
                 }
             } catch (e: Exception) {
-                CrashTrap.recordNonFatal(e, "main loader thread")
+                CrashTrap.recordNonFatal(e, "match load thread")
                 synchronized(lines) { lines += "Load failed: ${e.message}" }
             }
             GameHolder.bundle = game
             val all = loaded + EngineLoader.selfTestPacket()
             val report = synchronized(lines) { lines.joinToString("\n") }
+            val src = matchSource
             runOnUiThread {
                 loadFinished = true
                 packets = all
                 packetIndex = 0
                 loadReport = report
-                playButton.isEnabled = game != null
+                refreshPlayEnabled()
                 applyCurrentPacket()
-                // Slice 23: a load the menu's START requested goes
-                // straight into the match; otherwise the original
-                // menu becomes the front screen the first time a data
-                // load lands (the shell stays one Back-press away).
+                // A load the menu's START requested (or Play with
+                // nothing loaded) goes straight into the match.
                 if (autoPlayAfterLoad) {
                     autoPlayAfterLoad = false
                     if (game != null) {
                         startActivity(Intent(this@MainActivity, GameActivity::class.java))
                     }
-                } else if (menuAssets != null && !menuShownOnce) {
-                    menuShownOnce = true
-                    showMenu()
                 }
                 // Off the critical path: the van joins the View cycle
                 // whenever it lands (see startRadarVanLoad).
-                vanSource?.let { startRadarVanLoad(it, generation) }
+                src?.let { startRadarVanLoad(it, generation) }
                 // Slice 19: audio too is off the critical path — the
                 // resolver build (streamed archives + the INI audio
                 // layer) lands whenever it lands; a match that starts
                 // before it joins the audio at its next drain once
                 // GameAudioHolder is ready (see GameActivity).
                 val g = game
-                if (g != null) {
-                    vanSource?.let { startAudioLoad(it, extractDir, g.session.human.faction, generation) }
+                if (g != null && src != null) {
+                    startAudioLoad(src, extractDir, g.session.human.faction, generation)
+                }
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
+    /**
+     * Slice 25 — the map census, LAZY ([ShellFlow.LazyPhase]): built
+     * only when a surface that needs it first opens — the original
+     * skirmish screen or the shell's setup dialog — never at boot
+     * and never as part of a match load, so it can never delay "Menu
+     * ready". Until it lands, both surfaces show their "still
+     * building" state (the skirmish screen's map controls stay in
+     * their disabled look — see [refreshMenuChrome]). The build
+     * itself (slice 18) reuses the cached TSV whenever MapsZH.big is
+     * unchanged, so a repeat open is a fingerprint check, not a
+     * re-parse. Its report lines append to the pinned load report,
+     * like the van's and audio's.
+     */
+    private fun ensureCensus() {
+        val source = bootedSource ?: return
+        val key = bootSourceKey ?: return
+        if (censusBuiltKey == key && skirmishMaps != null) return
+        if (censusThread?.isAlive == true && censusRunningKey == key) return
+        censusRunningKey = key
+        val generation = loadGeneration
+        censusThread = Thread {
+            val lines = mutableListOf<String>()
+            val log: (String) -> Unit = { line -> synchronized(lines) { lines += line } }
+            try {
+                buildCensus(source, log)
+                censusBuiltKey = key
+            } catch (e: Exception) {
+                CrashTrap.recordNonFatal(e, "map census background build")
+                log("Map census: FAILED — ${e.message}")
+            }
+            runOnUiThread {
+                if (generation != loadGeneration) return@runOnUiThread
+                val extra = synchronized(lines) { lines.joinToString("\n") }
+                if (extra.isNotEmpty()) {
+                    loadReport = if (loadReport.isEmpty()) extra else loadReport + "\n" + extra
+                    refreshStatusText()
+                }
+                // If the original skirmish screen is up, its map
+                // controls light up the moment the census lands.
+                val view = menuView
+                if (view != null && view.visibility == View.VISIBLE &&
+                    view.screen == GuiMenuView.Screen.SKIRMISH
+                ) {
+                    refreshMenuChrome()
                 }
             }
         }.apply { isDaemon = true; start() }
