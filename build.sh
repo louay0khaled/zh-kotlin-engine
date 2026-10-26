@@ -229,6 +229,23 @@ else
   echo "GUI menu archives missing; gui menu probe skipped"
 fi
 
+echo "================ GUI MOD FOUNDATION (stage 4 slice 24: UI override mod groundwork) ================"
+if [ -f data/WindowZH.big ] && [ -f data/Ini.big ] && [ -f "$HOME/workspace/user/files/INIZH_0_awf8.big" ] \
+   && [ -f data/TexturesZH.big ] && [ -f data/Textures.big ] && [ -f "$HOME/workspace/user/files/W3DZH.big" ]; then
+  "$KOTLINC" -cp out/stage1.jar probe-src/GuiModProbe.kt -include-runtime -d out/gui-mod.jar
+  java -Xmx2g -Djava.awt.headless=true -cp out/gui-mod.jar:out/stage1.jar probe.GuiModProbeKt \
+    data/WindowZH.big \
+    data/Ini.big \
+    "$HOME/workspace/user/files/INIZH_0_awf8.big" \
+    data/TexturesZH.big \
+    data/Textures.big \
+    "$HOME/workspace/user/files/W3DZH.big" \
+    out/gui-mod-inventory.txt \
+    out/zh-ui-mod-skeleton.big | tee out/gui-mod-probe.txt
+else
+  echo "GUI mod archives missing; gui mod probe skipped"
+fi
+
 echo "================ SCENE CACHE PROBE (stage 4 slice 13: fast start) ================"
 if [ -f "$HOME/workspace/user/files/W3DZH.big" ] && [ -f data/W3D.big ] \
    && [ -f "$HOME/workspace/user/files/MapsZH_2_7444.big" ] \
