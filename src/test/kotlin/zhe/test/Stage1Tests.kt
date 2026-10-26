@@ -69,6 +69,8 @@ fun runAllTests() {
     testBig()
     println("== BIG streaming reader (slice 11) ==")
     testStreamedBig()
+    println("== BIG writer (stage 4 slice 24: UI override mod groundwork) ==")
+    testBigWriter()
     println("== INI parser ==")
     testIni()
     println("== W3D parser ==")
@@ -115,6 +117,8 @@ fun runAllTests() {
     testPatchLayer()
     println("== GUI .wnd PARSER (stage 4 slice 22: original GUI foundation) ==")
     testGui()
+    println("== SHELL-FIRST STARTUP CONTRACT (stage 4 slice 25) ==")
+    testShellFlow()
     if (!Check.summary()) exitProcess(1)
 }
 
