@@ -5,6 +5,7 @@ import zhe.dds.DdsImage
 import zhe.ini.IniBlock
 import zhe.ini.IniDocument
 import zhe.ini.IniParser
+import zhe.ini.splitOnWhitespace
 import zhe.io.FormatException
 import zhe.map.BlendTileData
 import zhe.map.HeightMapData
@@ -575,6 +576,20 @@ class TemplateModelRef(
 )
 
 /**
+ * Slice 26: plain-data snapshot of a [TemplateModels]' resolution
+ * maps — the form the TemplateStore binary cache serializes, so a
+ * cold start can restore the model resolution without re-parsing
+ * the INI corpus. [TemplateModelRef] fields are public, so the
+ * store reads and rebuilds them directly.
+ */
+class TemplateModelsData(
+    val ownModel: Map<String, TemplateModelRef>,
+    val reskinBase: Map<String, String>,
+    val families: Map<String, String>,
+    val firstDrawClass: Map<String, String>
+)
+
+/**
  * The template -> W3D model chain, resolved from the real INI data the
  * way the retail engine picks an object's base (undamaged, at-rest)
  * model:
@@ -607,6 +622,10 @@ class TemplateModels private constructor(
 
     fun firstDrawClassOf(templateName: String): String? = firstDrawClass[templateName.lowercase()]
 
+    /** Slice 26: snapshot the resolution maps for the TemplateStore binary cache. */
+    fun toData(): TemplateModelsData =
+        TemplateModelsData(ownModel, reskinBase, families, firstDrawClass)
+
     /** The template's base model, following reskin inheritance; null when the chain declares none. */
     fun baseModelOf(templateName: String): TemplateModelRef? {
         var current = templateName.lowercase()
@@ -623,6 +642,10 @@ class TemplateModels private constructor(
     }
 
     companion object {
+        /** Slice 26: rebuild from a [TemplateModelsData] snapshot (TemplateStore binary cache). */
+        fun fromData(data: TemplateModelsData): TemplateModels =
+            TemplateModels(data.ownModel, data.reskinBase, data.families, data.firstDrawClass)
+
         /** Base model declared by ONE Draw module, or null. */
         private fun drawBaseModel(d: IniBlock): TemplateModelRef? {
             if (d.moduleClass.equals("W3DTreeDraw", ignoreCase = true)) {
@@ -670,37 +693,60 @@ class TemplateModels private constructor(
         fun load(extractDir: File, patchObjectDocs: List<IniDocument>): TemplateModels {
             val files = extractDir.listFiles { f -> f.isFile && f.name.endsWith(".ini", ignoreCase = true) }
                 ?.sortedBy { it.name } ?: emptyList()
+            // Slice 26: each file is parsed ONCE into a (name, doc)
+            // list the family scan and the model pass share — the
+            // pre-26 code parsed the Object family twice (once per
+            // pass) on every load.
+            val docs = files.mapNotNull { f ->
+                try { f.name to IniParser.parse(f.readBytes()) } catch (e: Exception) { null }
+            }
+            return build(docs, patchObjectDocs)
+        }
 
+        /**
+         * Slice 26 (old-port adoption 3): the same resolution as
+         * [load], reading the INI entries directly from the INI
+         * archive's bytes (no extract-to-disk roundabout). Entries
+         * are matched by their extract-flattened names in the same
+         * order, so the result is identical to the directory load
+         * over the same data (proven by test).
+         */
+        fun loadFromArchive(inizh: BigSource, patchObjectDocs: List<IniDocument>): TemplateModels {
+            fun flat(name: String): String = name.replace('\\', '_').replace('/', '_')
+            val docs = inizh.entries
+                .filter { it.name.endsWith(".ini", ignoreCase = true) }
+                .sortedBy { flat(it.name) }
+                .mapNotNull { e ->
+                    try { flat(e.name) to IniParser.parse(inizh.extract(e)) } catch (ex: Exception) { null }
+                }
+            return build(docs, patchObjectDocs)
+        }
+
+        private fun build(
+            docs: List<Pair<String, IniDocument>>,
+            patchObjectDocs: List<IniDocument>
+        ): TemplateModels {
             val families = HashMap<String, String>()
             fun scanFamilies(doc: IniDocument) {
                 for (kind in listOf("Object", "ObjectReskin", "Road")) {
                     for (b in doc.blocks(kind)) {
                         val raw = b.name ?: continue
-                        val name = raw.trim().split(Regex("\\s+")).firstOrNull() ?: continue
+                        val name = splitOnWhitespace(raw).firstOrNull() ?: continue
                         families.putIfAbsent(name.lowercase(), kind)
                     }
                 }
             }
-            for (f in files) {
-                val doc = try { IniParser.parse(f.readBytes()) } catch (e: Exception) { continue }
-                scanFamilies(doc)
-            }
+            for ((_, doc) in docs) scanFamilies(doc)
             for (doc in patchObjectDocs) scanFamilies(doc)
 
             val ownModel = HashMap<String, TemplateModelRef>()
             val reskinBase = HashMap<String, String>()
             val firstDrawClass = HashMap<String, String>()
             val objectDocs = mutableListOf<IniDocument>()
-            files.firstOrNull { it.name.equals("Data_INI_Default_Object.ini", ignoreCase = true) }
-                ?.let { f ->
-                    try { IniParser.parse(f.readBytes()) } catch (e: Exception) { null }
-                        ?.let { objectDocs += it }
-                }
-            files.filter { it.name.startsWith("Data_INI_Object", ignoreCase = true) }
-                .forEach { f ->
-                    try { IniParser.parse(f.readBytes()) } catch (e: Exception) { null }
-                        ?.let { objectDocs += it }
-                }
+            docs.firstOrNull { it.first.equals("Data_INI_Default_Object.ini", ignoreCase = true) }
+                ?.let { objectDocs += it.second }
+            docs.filter { it.first.startsWith("Data_INI_Object", ignoreCase = true) }
+                .forEach { objectDocs += it.second }
             objectDocs += patchObjectDocs
             // Slice 21: with patch documents present, Object blocks are
             // composed with the same engine semantics TemplateDb uses
@@ -721,7 +767,7 @@ class TemplateModels private constructor(
             for (doc in objectDocs) {
                 for (b in doc.blocks("ObjectReskin")) {
                     val raw = b.name ?: continue
-                    val parts = raw.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                    val parts = splitOnWhitespace(raw)
                     if (parts.isEmpty()) continue
                     val key = parts[0].lowercase()
                     if (parts.size >= 2) reskinBase[key] = parts[1].lowercase()

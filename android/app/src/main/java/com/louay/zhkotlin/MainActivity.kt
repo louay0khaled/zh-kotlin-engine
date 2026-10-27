@@ -1177,12 +1177,12 @@ class MainActivity : Activity() {
                     // Van packet (viewer-only) trails in the background.
                     val result = if (choice != null) {
                         EngineLoader.loadSkirmish(
-                            source, extractDir, File(filesDir, "scene-cache"),
+                            source, File(filesDir, "scene-cache"),
                             choice.mapEntry, choice.humanKit, choice.aiKit, log
                         )
                     } else {
                         EngineLoader.loadMatch(
-                            source, extractDir, File(filesDir, "scene-cache"), log
+                            source, File(filesDir, "scene-cache"), log
                         )
                     }
                     game = result.bundle
@@ -1319,8 +1319,10 @@ class MainActivity : Activity() {
      * after the match is ready (same pattern as the Radar Van): open
      * the seven audio archives through the layered source (streamed
      * on the files route, in-memory on SAF), parse the INI audio
-     * layer from the extract dir the match load already populated,
-     * and resolve the human faction's music track. The result lands
+     * layer from the extract dir (slice 26: populated on THIS thread
+     * via EngineLoader.populateIniExtract — the match load parses
+     * its templates straight from the archive and no longer
+     * extracts), and resolve the human faction's music track. The result lands
      * in [GameAudioHolder]; failure or absence is reported and the
      * game simply plays silent — audio never gates PLAY.
      *
@@ -1353,6 +1355,7 @@ class MainActivity : Activity() {
                         alog("Audio: $n failed to open (${e.message})")
                     }
                 }
+                EngineLoader.populateIniExtract(source, extractDir)
                 val iniCount = extractDir.listFiles { f ->
                     f.name.endsWith(".ini", ignoreCase = true)
                 }?.size ?: 0

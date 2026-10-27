@@ -9,6 +9,9 @@ import java.io.DataOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.security.DigestInputStream
+import java.security.DigestOutputStream
 import java.security.MessageDigest
 import java.util.IdentityHashMap
 
@@ -29,8 +32,9 @@ import java.util.IdentityHashMap
  *  - the source fingerprint matches the archives actually opened for
  *    the scene (see [sourceFingerprint]: any changed/added/removed
  *    game file invalidates),
- *  - the payload's content hash matches the header (any corruption,
- *    truncation, or absurd count rejects the whole entry).
+ *  - the payload's streaming SHA-256 (v3; v2 used a field-by-field
+ *    content hash) matches the header (any corruption, truncation,
+ *    or absurd count rejects the whole entry).
  *
  * Any failure returns null from [load] and the caller rebuilds —
  * silently and safely. Writes are atomic: a temp file in the same
@@ -44,8 +48,21 @@ object SceneCache {
      * content hash covers it — a v1 entry is rejected by the version
      * check and rebuilt, which also flushes pre-slice-15 scenes whose
      * terrain UVs predate the atlas gutter.
+     *
+     * v3 (slice 26): the payload is written and read in bulk chunks
+     * instead of one DataOutputStream primitive per value (~17M calls
+     * for a full scene), and integrity is a SHA-256 of the payload
+     * BYTES, digested while streaming — v2 re-hashed the reconstructed
+     * object graph field by field on every load (measured: of a 2.5 s
+     * JVM cache load, ~1.9 s was per-primitive stream reads and
+     * ~0.6 s the content hash). The field order is unchanged; only
+     * the hash's meaning narrowed from "hash of the content" to "hash
+     * of the bytes the content was read from", which is the integrity
+     * property the loader actually needs. [contentHash] remains for
+     * logical comparisons (probes/tests). v2 entries are rejected by
+     * the version check and rebuilt once.
      */
-    const val FORMAT_VERSION = 2
+    const val FORMAT_VERSION = 3
 
     private val MAGIC = byteArrayOf(0x5A, 0x48, 0x53, 0x43) // "ZHSC"
 
@@ -175,6 +192,12 @@ object SceneCache {
      * so a killed write never leaves a half-valid cache behind.
      * Throws on I/O failure or an unserializable texture — the caller
      * logs it and continues without a cache.
+     *
+     * Format v3: header (magic, version, fingerprint, payload hash),
+     * then the payload — counts, texture table, triangles — written
+     * through a digest stream in bulk chunks; the fixed-width hex
+     * hash is patched into its header slot once the payload's digest
+     * is known.
      */
     fun save(file: File, fingerprint: String, data: Data) {
         val table = textureTable(data.triangles)
@@ -183,14 +206,18 @@ object SceneCache {
                 "texture ${tex.width}x${tex.height} has ${tex.argb.size} pixels — not serializable"
             }
         }
-        val hash = contentHash(data)
         file.parentFile?.mkdirs()
         val tmp = File(file.parentFile, file.name + ".tmp")
-        DataOutputStream(BufferedOutputStream(FileOutputStream(tmp))).use { out ->
-            out.write(MAGIC)
-            out.writeInt(FORMAT_VERSION)
-            out.writeUTF(fingerprint)
-            out.writeUTF(hash)
+        val md = MessageDigest.getInstance("SHA-256")
+        BufferedOutputStream(FileOutputStream(tmp), BUFFER_BYTES).use { bos ->
+            val head = DataOutputStream(bos)
+            head.write(MAGIC)
+            head.writeInt(FORMAT_VERSION)
+            head.writeUTF(fingerprint)
+            head.writeUTF(HASH_PLACEHOLDER)
+            head.flush()
+            val digest = DigestOutputStream(bos, md)
+            val out = BulkWriter(digest)
             out.writeInt(data.terrainTriangleCount)
             out.writeInt(data.placedCount)
             out.writeInt(table.size)
@@ -218,6 +245,12 @@ object SceneCache {
                     (if (tri.blend.alphaTest) 1 else 0) or (if (tri.blend.depthWrite) 2 else 0)
                 )
             }
+            out.flush()
+            digest.flush()
+        }
+        RandomAccessFile(tmp, "rw").use { raf ->
+            raf.seek(hashOffset(fingerprint).toLong())
+            raf.write(md.digest().toHex().toByteArray(Charsets.US_ASCII))
         }
         if (!tmp.renameTo(file)) {
             // POSIX rename replaces atomically; some filesystems refuse
@@ -234,18 +267,26 @@ object SceneCache {
     /**
      * Load a cache written by [save]. Returns null on ANY problem —
      * absent file, wrong magic/version, fingerprint mismatch, corrupt
-     * or absurd payload, content-hash mismatch. Never throws.
+     * or absurd payload, payload-hash mismatch. Never throws.
      */
     fun load(file: File, expectedFingerprint: String): Data? {
         if (!file.isFile) return null
         return try {
-            DataInputStream(BufferedInputStream(FileInputStream(file))).use { inp ->
+            FileInputStream(file).use { fis ->
+                val raw = BufferedInputStream(fis, BUFFER_BYTES)
+                val head = DataInputStream(raw)
                 val magic = ByteArray(MAGIC.size)
-                inp.readFully(magic)
+                head.readFully(magic)
                 if (!magic.contentEquals(MAGIC)) return null
-                if (inp.readInt() != FORMAT_VERSION) return null
-                if (inp.readUTF() != expectedFingerprint) return null
-                val expectedHash = inp.readUTF()
+                if (head.readInt() != FORMAT_VERSION) return null
+                if (head.readUTF() != expectedFingerprint) return null
+                val expectedHash = head.readUTF()
+                // Everything after the header is payload: it streams
+                // through the digest as the bulk reader consumes it, so
+                // verification costs no extra pass over the data.
+                val md = MessageDigest.getInstance("SHA-256")
+                val digest = DigestInputStream(raw, md)
+                val inp = BulkReader(digest)
                 val terrainTriangleCount = inp.readInt()
                 val placedCount = inp.readInt()
                 if (terrainTriangleCount < 0 || placedCount < 0) return null
@@ -274,7 +315,7 @@ object SceneCache {
                 repeat(triCount) {
                     val p0 = readVec(inp); val p1 = readVec(inp); val p2 = readVec(inp)
                     val n0 = readVec(inp); val n1 = readVec(inp); val n2 = readVec(inp)
-                    val flags = inp.readByte().toInt()
+                    val flags = inp.readByte()
                     if (flags and 0xFC != 0) return null
                     val uv = if (flags and 1 != 0) FloatArray(6) { inp.readFloat() } else null
                     val texture = if (flags and 2 != 0) {
@@ -284,10 +325,10 @@ object SceneCache {
                     } else null
                     val flatColor = inp.readInt()
                     val tint = inp.readInt()
-                    val srcBlend = inp.readByte().toInt()
-                    val dstBlend = inp.readByte().toInt()
+                    val srcBlend = inp.readByte()
+                    val dstBlend = inp.readByte()
                     if (srcBlend !in 0..7 || dstBlend !in 0..7) return null
-                    val blendFlags = inp.readByte().toInt()
+                    val blendFlags = inp.readByte()
                     if (blendFlags and 0xFC != 0) return null
                     val blend = BlendSpec(
                         srcBlend, dstBlend,
@@ -296,10 +337,9 @@ object SceneCache {
                     )
                     tris += RenderTri(p0, p1, p2, n0, n1, n2, uv, texture, flatColor, tint, blend)
                 }
-                if (inp.read() != -1) return null // trailing garbage
-                val data = Data(tris, terrainTriangleCount, placedCount)
-                if (contentHash(data) != expectedHash) return null
-                data
+                if (digest.read() != -1) return null // trailing garbage
+                if (md.digest().toHex() != expectedHash) return null
+                Data(tris, terrainTriangleCount, placedCount)
             }
         } catch (e: Exception) {
             null
@@ -317,12 +357,89 @@ object SceneCache {
         return table
     }
 
-    private fun writeVec(out: DataOutputStream, v: Vec3) {
+    private fun writeVec(out: BulkWriter, v: Vec3) {
         out.writeFloat(v.x); out.writeFloat(v.y); out.writeFloat(v.z)
     }
 
-    private fun readVec(inp: DataInputStream): Vec3 =
+    private fun readVec(inp: BulkReader): Vec3 =
         Vec3(inp.readFloat(), inp.readFloat(), inp.readFloat())
+
+    /** Chunk size for the bulk payload streams (256 KiB). */
+    private const val BUFFER_BYTES = 1 shl 18
+
+    /** Fixed-width stand-in written in the hash slot before the payload
+     *  digest exists; patched with the real hex digest after streaming. */
+    private val HASH_PLACEHOLDER = "0".repeat(64)
+
+    /** Byte offset of the hash hex inside the file: magic + version +
+     *  UTF length prefix + fingerprint bytes + UTF length prefix.
+     *  Fingerprints are lowercase hex (ASCII), so the modified-UTF-8
+     *  length writeUTF emits equals the plain byte count. */
+    private fun hashOffset(fingerprint: String): Int =
+        MAGIC.size + 4 + 2 + fingerprint.toByteArray(Charsets.UTF_8).size + 2
+
+    /**
+     * Slice 26: chunk-buffered big-endian primitive writer — the same
+     * byte layout DataOutputStream produces, without a virtual call
+     * (and bounds work) per value.
+     */
+    private class BulkWriter(private val out: java.io.OutputStream) {
+        private val buf = java.nio.ByteBuffer.allocate(BUFFER_BYTES)
+
+        fun writeInt(v: Int) { ensure(4); buf.putInt(v) }
+        fun writeFloat(f: Float) { ensure(4); buf.putFloat(f) }
+        fun writeByte(v: Int) { ensure(1); buf.put(v.toByte()) }
+
+        private fun ensure(n: Int) { if (buf.remaining() < n) flush() }
+
+        fun flush() {
+            buf.flip()
+            out.write(buf.array(), 0, buf.limit())
+            buf.clear()
+        }
+    }
+
+    /**
+     * Slice 26: chunk-buffered big-endian primitive reader, the mirror
+     * of [BulkWriter]. Throws EOFException on a truncated payload,
+     * which [load] maps to a cache miss like every other corruption.
+     */
+    private class BulkReader(private val inp: java.io.InputStream) {
+        private val buf = ByteArray(BUFFER_BYTES)
+        private var pos = 0
+        private var limit = 0
+
+        private fun ensure(n: Int) {
+            if (limit - pos >= n) return
+            val rem = limit - pos
+            System.arraycopy(buf, pos, buf, 0, rem)
+            pos = 0
+            limit = rem
+            while (limit < n) {
+                val read = inp.read(buf, limit, buf.size - limit)
+                if (read < 0) throw java.io.EOFException("scene cache payload truncated")
+                limit += read
+            }
+        }
+
+        fun readInt(): Int {
+            ensure(4)
+            val v = ((buf[pos].toInt() and 0xFF) shl 24) or
+                ((buf[pos + 1].toInt() and 0xFF) shl 16) or
+                ((buf[pos + 2].toInt() and 0xFF) shl 8) or
+                (buf[pos + 3].toInt() and 0xFF)
+            pos += 4
+            return v
+        }
+
+        fun readFloat(): Float = Float.fromBits(readInt())
+
+        /** Sign-extended byte, mirroring DataInputStream.readByte(). */
+        fun readByte(): Int {
+            ensure(1)
+            return buf[pos++].toInt()
+        }
+    }
 
     private fun ByteArray.toHex(): String {
         val sb = StringBuilder(size * 2)

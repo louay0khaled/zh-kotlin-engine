@@ -98,9 +98,15 @@ object IniParser {
         // tolerated because retail tolerates it: shipped files contain lines
         // like `End Upgrade_AmericaHallfireDrone` (an annotating typo), and
         // requiring an exact match leaves the block open and cascades.
+        // Slice 26: manual first-token scan — this getter runs on EVERY
+        // parsed line, and the previous split(Regex("\\s+")) form built a
+        // fresh Regex + token list per call (the corpus is ~550k lines).
         val isEnd: Boolean
-            get() = text.split(Regex("\\s+"), limit = 2).first()
-                .equals("End", ignoreCase = true)
+            get() {
+                var end = 0
+                while (end < text.length && !isIniWhitespace(text[end])) end++
+                return text.substring(0, end).equals("End", ignoreCase = true)
+            }
     }
 
     private class Builder(
@@ -259,7 +265,7 @@ object IniParser {
     private fun keyOf(line: Line): String {
         val eq = line.text.indexOf('=')
         return if (eq >= 0) line.text.substring(0, eq).trim().lowercase()
-        else line.text.split(Regex("\\s+")).first().lowercase()
+        else firstIniToken(line.text).lowercase()
     }
 
     private fun moduleClassOf(b: Builder): String? =
@@ -291,15 +297,14 @@ object IniParser {
         val eq = line.text.indexOf('=')
         return if (eq >= 0) {
             val kind = line.text.substring(0, eq).trim()
-            val tokens = line.text.substring(eq + 1).trim()
-                .split(Regex("\\s+")).filter { it.isNotEmpty() }
+            val tokens = splitOnWhitespace(line.text.substring(eq + 1).trim())
             when {
                 tokens.isEmpty() -> Builder(kind, null, null, line.number)
                 tokens.size == 1 -> Builder(kind, tokens[0], null, line.number)
                 else -> Builder(kind, tokens.drop(1).joinToString(" "), tokens[0], line.number)
             }
         } else {
-            val tokens = line.text.split(Regex("\\s+")).filter { it.isNotEmpty() }
+            val tokens = splitOnWhitespace(line.text)
             Builder(
                 tokens[0],
                 if (tokens.size > 1) tokens.drop(1).joinToString(" ") else null,
@@ -342,4 +347,42 @@ object IniParser {
         }
         return line
     }
+}
+
+/**
+ * Slice 26: the whitespace set of the `Regex("\\s+")` these helpers
+ * replace — space, tab, LF, VT, FF, CR, exactly the regex `\s` class
+ * (NOT Char.isWhitespace, which also matches Unicode space separators
+ * the regex would not split on).
+ */
+internal fun isIniWhitespace(c: Char): Boolean =
+    c == ' ' || c == '\t' || c == '\n' || c == '\u000B' || c == '\u000C' || c == '\r'
+
+/** First whitespace-delimited token of [text] ("" when it has none). */
+internal fun firstIniToken(text: String): String {
+    var end = 0
+    while (end < text.length && !isIniWhitespace(text[end])) end++
+    return text.substring(0, end)
+}
+
+/**
+ * Slice 26: split on whitespace runs, dropping empties — the tokens of
+ * `text.split(Regex("\\s+")).filter { it.isNotEmpty() }`, produced by a
+ * single scan instead of a per-call Regex construction + split list.
+ * The INI corpus is ~550k lines and the template resolution walks it
+ * field by field; this runs in all of those loops.
+ */
+internal fun splitOnWhitespace(text: String): List<String> {
+    val out = ArrayList<String>()
+    var i = 0
+    val n = text.length
+    while (i < n) {
+        while (i < n && isIniWhitespace(text[i])) i++
+        if (i >= n) break
+        var j = i
+        while (j < n && !isIniWhitespace(text[j])) j++
+        out += text.substring(i, j)
+        i = j
+    }
+    return out
 }

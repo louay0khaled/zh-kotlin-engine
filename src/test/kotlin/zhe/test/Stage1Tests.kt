@@ -119,6 +119,10 @@ fun runAllTests() {
     testGui()
     println("== SHELL-FIRST STARTUP CONTRACT (stage 4 slice 25) ==")
     testShellFlow()
+    println("== TEMPLATE STORE BINARY CACHE (stage 4 slice 26) ==")
+    testTemplateStore()
+    println("== APP DEFAULTS (stage 4 slice 26: 60 tps app rate) ==")
+    testAppDefaults()
     if (!Check.summary()) exitProcess(1)
 }
 

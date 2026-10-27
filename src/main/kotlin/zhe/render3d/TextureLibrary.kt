@@ -1,5 +1,6 @@
 package zhe.render3d
 
+import zhe.big.BigEntry
 import zhe.big.BigSource
 import zhe.dds.DdsImage
 import zhe.io.FormatException
@@ -86,6 +87,30 @@ class TextureLibrary(private val archive: BigSource) {
 
     private fun keyOf(name: String): String = basename(name).lowercase()
 
+    /**
+     * Slice 26: first-match entry indexes, built once per library in
+     * archive order. [decode] previously ran up to four linear scans
+     * over the whole entry table per texture (each step re-deriving
+     * every entry's key), which priced a fresh-library resolve at
+     * ~3.6 ms per texture on the desktop JVM — a scene build resolves
+     * hundreds. The maps record the FIRST entry per key, so lookups
+     * return exactly the entry the scans found: same precedence
+     * (exact basename, then stem.dds, then stem.tga, then any entry
+     * sharing the stem), same winner.
+     */
+    private class EntryIndex(val byBasename: Map<String, BigEntry>, val byStem: Map<String, BigEntry>)
+
+    private val entryIndex: EntryIndex by lazy {
+        val byBasename = HashMap<String, BigEntry>()
+        val byStem = HashMap<String, BigEntry>()
+        for (e in archive.entries) {
+            val key = keyOf(e.name)
+            byBasename.putIfAbsent(key, e)
+            byStem.putIfAbsent(key.substringBeforeLast('.'), e)
+        }
+        EntryIndex(byBasename, byStem)
+    }
+
     /** Reverse the row order (display order -> W3D UV order; see the class doc). */
     private fun flipRows(argb: IntArray, width: Int, height: Int): IntArray {
         val out = IntArray(argb.size)
@@ -109,11 +134,13 @@ class TextureLibrary(private val archive: BigSource) {
         val stem = key.substringBeforeLast('.', key)
         // Archive lookup keys are full paths; match on the basename with a
         // preference order: exact name, then .dds, then .tga, then any
-        // entry whose stem matches.
-        val entry = archive.entries.firstOrNull { keyOf(it.name) == key }
-            ?: archive.entries.firstOrNull { keyOf(it.name) == "$stem.dds" }
-            ?: archive.entries.firstOrNull { keyOf(it.name) == "$stem.tga" }
-            ?: archive.entries.firstOrNull { keyOf(it.name).substringBeforeLast('.') == stem }
+        // entry whose stem matches. (Slice 26: served from the first-match
+        // index above — the same entries the four scans used to find.)
+        val index = entryIndex
+        val entry = index.byBasename[key]
+            ?: index.byBasename["$stem.dds"]
+            ?: index.byBasename["$stem.tga"]
+            ?: index.byStem[stem]
             ?: return null
         val entryName = entry.name
         val bytes = archive.extract(entryName) ?: return null

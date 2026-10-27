@@ -31,6 +31,7 @@ import zhe.sim.IniPatchLayer
 import zhe.sim.PassabilityGrid
 import zhe.sim.SimWorld
 import zhe.sim.TemplateDb
+import zhe.sim.TemplateStore
 import zhe.w3d.Vec3
 import java.io.File
 import kotlin.math.max
@@ -184,12 +185,18 @@ class SafTree(private val resolver: ContentResolver, private val treeUri: Uri) :
 
     init {
         val found = LinkedHashMap<String, Uri>()
+        val foundDepth = HashMap<String, Int>()
         val rootId = DocumentsContract.getTreeDocumentId(treeUri)
-        walk(rootId, 0, found)
+        walk(rootId, 0, found, foundDepth)
         files = found
     }
 
-    private fun walk(docId: String, depth: Int, out: MutableMap<String, Uri>) {
+    private fun walk(
+        docId: String,
+        depth: Int,
+        out: MutableMap<String, Uri>,
+        outDepth: MutableMap<String, Int>
+    ) {
         if (depth > 3 || out.size > 4000) return
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
         val projection = arrayOf(
@@ -203,12 +210,20 @@ class SafTree(private val resolver: ContentResolver, private val treeUri: Uri) :
                 val name = cursor.getString(1) ?: continue
                 val mime = cursor.getString(2)
                 if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                    walk(childId, depth + 1, out)
+                    walk(childId, depth + 1, out, outDepth)
                 } else {
-                    out.putIfAbsent(
-                        name.lowercase(),
-                        DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
-                    )
+                    // Slice 26: same deterministic collision rule as
+                    // FileTree — shallowest wins, URI order breaks
+                    // ties (see the FileTree walk).
+                    val key = name.lowercase()
+                    val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                    val prev = out[key]
+                    if (prev == null || depth < outDepth.getValue(key) ||
+                        (depth == outDepth.getValue(key) && uri.toString() < prev.toString())
+                    ) {
+                        out[key] = uri
+                        outDepth[key] = depth
+                    }
                 }
             }
         }
@@ -238,6 +253,7 @@ class FileTree(val root: File, maxDepth: Int = 5) : ArchiveSource {
 
     init {
         val found = LinkedHashMap<String, File>()
+        val foundDepth = HashMap<String, Int>()
         val stack = ArrayDeque<Pair<File, Int>>()
         stack.add(root to 0)
         while (stack.isNotEmpty()) {
@@ -248,7 +264,25 @@ class FileTree(val root: File, maxDepth: Int = 5) : ArchiveSource {
                 if (child.isDirectory) {
                     if (depth < maxDepth && !child.name.startsWith(".")) stack.add(child to depth + 1)
                 } else {
-                    found.putIfAbsent(child.name.lowercase(), child)
+                    // Slice 26 (old-port adoption 4, scoped): a
+                    // basename collision inside one tree is resolved
+                    // DETERMINISTICALLY — the shallowest file (closest
+                    // to the game root, where the retail archives
+                    // live) wins, path order breaks ties — instead of
+                    // whichever file the filesystem walk happened to
+                    // visit first. (The ZH game root also contains the
+                    // classic game's subfolder, whose same-named
+                    // archives must never shadow the ZH copies here;
+                    // across trees, LayeredSource's ZH-first rule
+                    // governs.)
+                    val key = child.name.lowercase()
+                    val prev = found[key]
+                    if (prev == null || depth < foundDepth.getValue(key) ||
+                        (depth == foundDepth.getValue(key) && child.absolutePath < prev.absolutePath)
+                    ) {
+                        found[key] = child
+                        foundDepth[key] = depth
+                    }
                 }
             }
         }
@@ -327,6 +361,25 @@ class LayeredSource(
  * for the bundle's lifetime so models resolve on first use; streamed
  * archives make that cheap (indexes only).
  */
+/**
+ * Slice 26 memory headroom — the per-match-load cache budget, set by
+ * the owner's order: «خليه ياخذ 2 جيجا ذاكرة لكل تحميل» (let it take
+ * 2 GB of memory per load). The combined ceilings:
+ *  - ZhGlView's GL texture LRU: 1 GiB byte cap (was 128 MiB);
+ *  - [MODEL_CACHE_CAP]: 2,048 model entries (was 256);
+ *  - [PART_CACHE_CAP]: 4,096 part entries (was 512).
+ * All three are CEILINGS, not reservations: every cache fills only as
+ * the match actually resolves assets, and the existing LRU eviction
+ * (the GL cache's eviction calls glDeleteTextures; bundles are
+ * discarded whole when a match ends) stays in force, so a device
+ * that grants less heap degrades instead of dying. The
+ * manifest's android:largeHeap="true" requests the maximum heap the
+ * device grants — the ceilings are ours, the actual grant is the
+ * system's; the app may use up to ~2 GB when the device allows it.
+ */
+private const val MODEL_CACHE_CAP = 2048
+private const val PART_CACHE_CAP = 4096
+
 class GameBundle(
     val session: GameSession,
     val staticTris: List<RenderTri>,
@@ -357,9 +410,19 @@ class GameBundle(
      * files on the per-frame path; they are bounded by the distinct
      * templates one match actually fields, and the whole bundle is
      * discarded when the match ends.
+     *
+     * Slice 26 (owner's headroom order: «خليه ياخذ 2 جيجا ذاكرة لكل
+     * تحميل» — let it take 2 GB per load): both caps raised to the
+     * combined-budget values declared above ([MODEL_CACHE_CAP] /
+     * [PART_CACHE_CAP]). The manifest already requests
+     * android:largeHeap="true", so the heap was never the binding
+     * limit — these conservative caps were. The raised ceilings let
+     * a big match hold its whole working set resident instead of
+     * re-resolving evicted models, while eviction still bounds a
+     * runaway.
      */
-    private val modelCacheCap = 256
-    private val partCacheCap = 512
+    private val modelCacheCap = MODEL_CACHE_CAP
+    private val partCacheCap = PART_CACHE_CAP
 
     /** Drop least-recently-used entries until [map] fits [cap] (the map must be access-ordered). */
     private fun <K, V> evictDownTo(map: LinkedHashMap<K, V>, cap: Int) {
@@ -521,14 +584,6 @@ object EngineLoader {
         path.replace('/', '\\').substringAfterLast('\\')
 
     /**
-     * Per-load archive cache over one [ArchiveSource]: parses each
-     * archive at most once, logs every opened archive WITH its origin
-     * (the slice-12 diagnosis rule), and closes streamed archives on
-     * eviction. Heavy one-shot archives are evicted as soon as their
-     * content has been extracted, so a scene build does not hold them
-     * all at once.
-     */
-    /**
      * Run [block], logging its start and its elapsed seconds. On a phone
      * these per-phase timings ARE the diagnosis when a load feels stuck:
      * the last "…" line without a "✓" is the step that is still running.
@@ -542,57 +597,132 @@ object EngineLoader {
         return result
     }
 
-    private var modelsCacheKey: String? = null
-    private var modelsCache: TemplateModels? = null
+    private var templatesCacheKey: String? = null
+    private var templatesCache: TemplateStore.Loaded? = null
 
     /**
-     * [TemplateModels] for an extracted-INI dir, loaded once and shared
-     * by the viewer scene and the match bundle (slice 12 loaded it twice,
-     * once per consumer, on the phone's critical path). Slice 21: the
-     * Community Patch layer is part of the cache key — a patched model
-     * resolution must never be served to a retail load or vice versa.
+     * Slice 26: the parsed template layer ([TemplateDb] +
+     * [TemplateModels] + the patch census counts) for one source
+     * fingerprint — the load audit's dominant cost, attacked three
+     * ways: parsed at most once per process (retained across
+     * matches), restored from the [TemplateStore] binary cache on a
+     * cold process instead of re-parsing ~550k lines of INI text,
+     * and the Community Patch layer itself parsed only on a store
+     * miss (its 2,269 documents were re-parsed on every match even
+     * though the resolution cannot change within a fingerprint).
+     * Any failure of the binary path degrades to the full parse,
+     * and a successful parse re-writes the binary entry.
      */
-    private fun templateModels(iniExtractDir: File, patch: IniPatchLayer?): TemplateModels {
-        val key = iniExtractDir.absolutePath + if (patch != null) "|patch" else "|retail"
-        val cached = modelsCache
-        if (cached != null && modelsCacheKey == key) return cached
-        val loaded = TemplateModels.load(iniExtractDir, patch?.patchObjectDocs ?: emptyList())
-        modelsCache = loaded
-        modelsCacheKey = key
+    private fun templates(
+        fingerprint: String,
+        inizhArc: BigSource,
+        patchArc: BigSource?,
+        cacheDir: File,
+        log: (String) -> Unit
+    ): TemplateStore.Loaded {
+        val cached = templatesCache
+        if (cached != null && templatesCacheKey == fingerprint) return cached
+        val cacheFile = File(cacheDir, "templates.bin")
+        TemplateStore.load(cacheFile, fingerprint)?.let { restored ->
+            log("Template data: binary cache hit — INI text parse skipped")
+            templatesCache = restored
+            templatesCacheKey = fingerprint
+            return restored
+        }
+        val patchLayer = patchArc?.let { arc ->
+            timed(log, "parse Community Patch INI layer") { IniPatchLayer.fromArchive(arc) }
+        }
+        // Slice 26 (old-port adoption 3): on a store miss the INI
+        // corpus parses directly from the INI archive's bytes — no
+        // extract-to-disk roundabout in the load path.
+        val db = timed(log, "load INI data (TemplateDb)") {
+            TemplateDb.loadFromArchive(inizhArc, patchLayer)
+        }
+        val models = timed(log, "resolve template models (TemplateModels)") {
+            TemplateModels.loadFromArchive(inizhArc, patchLayer?.patchObjectDocs ?: emptyList())
+        }
+        val loaded = TemplateStore.Loaded(
+            db, models,
+            patchLayer?.totalIniEntries ?: 0,
+            patchLayer?.consumedIniEntries ?: 0
+        )
+        try {
+            TemplateStore.save(cacheFile, fingerprint, loaded)
+        } catch (e: Exception) {
+            log("Template data: binary cache write failed (${e.message})")
+        }
+        templatesCache = loaded
+        templatesCacheKey = fingerprint
         return loaded
+    }
+
+    /**
+     * Slice 26 (old-port adoptions 1+2): the process-lifetime archive
+     * session. The old port mounts every archive once — index only —
+     * keeps every handle open for the process lifetime, and serves
+     * every later lookup from memory; the pre-26 loader instead built
+     * a fresh [LoadContext] per match load, re-opened and re-indexed
+     * every archive, and closed streamed archives mid-load on evict.
+     * Now: archives open at most once per [ArchiveSource] instance
+     * and stay open; a different source instance (folder re-picked)
+     * closes the retained streamed handles and starts a new session.
+     * In-memory (SAF) archives are the one exception — they are whole
+     * byte arrays, so [LoadContext.evictArc] still drops them.
+     */
+    private var sessionSource: ArchiveSource? = null
+    private val sessionArchives = HashMap<String, BigSource?>()
+
+    private fun sessionArc(
+        source: ArchiveSource,
+        basename: String,
+        log: (String) -> Unit
+    ): BigSource? {
+        if (sessionSource !== source) {
+            closeSessionArchives()
+            sessionSource = source
+        }
+        val key = basename.lowercase()
+        if (sessionArchives.containsKey(key)) return sessionArchives[key]
+        val parsed = try {
+            source.openArchive(basename)
+        } catch (e: Exception) {
+            log("archive $basename: parse failed (${e.message})")
+            null
+        }
+        if (parsed != null) log("archive $basename ← ${source.originOf(basename)}")
+        sessionArchives[key] = parsed
+        return parsed
+    }
+
+    private fun closeSessionArchives() {
+        for ((_, arc) in sessionArchives) {
+            if (arc is StreamedBigArchive) {
+                try {
+                    arc.close()
+                } catch (_: Exception) {
+                    // Already closed / never opened cleanly — nothing to do.
+                }
+            }
+        }
+        sessionArchives.clear()
     }
 
     private class LoadContext(
         private val source: ArchiveSource,
         private val log: (String) -> Unit
     ) {
-        private val arcCache = HashMap<String, BigSource?>()
-
-        fun arc(basename: String): BigSource? {
-            val key = basename.lowercase()
-            if (arcCache.containsKey(key)) return arcCache[key]
-            val parsed = try {
-                source.openArchive(basename)
-            } catch (e: Exception) {
-                log("archive $basename: parse failed (${e.message})")
-                null
-            }
-            if (parsed != null) log("archive $basename ← ${source.originOf(basename)}")
-            arcCache[key] = parsed
-            return parsed
-        }
+        fun arc(basename: String): BigSource? = sessionArc(source, basename, log)
 
         fun evictArc(basename: String) {
-            // Call sites evict only once the archive's content has been
-            // fully extracted and no other holder remains.
-            val removed = arcCache.remove(basename.lowercase())
-            if (removed is StreamedBigArchive) {
-                try {
-                    removed.close()
-                } catch (_: Exception) {
-                    // Already closed / never opened cleanly — nothing to do.
-                }
-            }
+            // Slice 26: streamed archives are no longer evicted — the
+            // session keeps their handles open for the process (the
+            // old port's attachFile pattern; a streamed archive costs
+            // only its index + one file descriptor). In-memory (SAF)
+            // archives still evict: dropping the reference is what
+            // frees their byte arrays.
+            val key = basename.lowercase()
+            val arc = sessionArchives[key] ?: return
+            if (arc !is StreamedBigArchive) sessionArchives.remove(key)
         }
 
         /**
@@ -677,11 +807,10 @@ object EngineLoader {
      */
     fun loadMatch(
         source: ArchiveSource,
-        iniExtractDir: File,
         cacheDir: File,
         log: (String) -> Unit
     ): LoadResult = loadMatchInternal(
-        source, iniExtractDir, cacheDir, log,
+        source, cacheDir, log,
         mapEntryName = "Tournament Tundra.map",
         cacheFileName = SceneCache.fileNameForMap("Tournament Tundra.map"),
         sceneLabel = "Tournament Tundra",
@@ -689,7 +818,14 @@ object EngineLoader {
         matchTitle = "Skirmish — Tournament Tundra",
         matchDetail = "America (you) vs GLA (AI)",
         readyLine = "Play match: READY — America (you) vs GLA (AI), Tournament Tundra",
-        sessionBuilder = { db, world, grid -> GameSession(db, world, grid, powerEnabled = true) }
+        sessionBuilder = { db, world, grid ->
+            // Slice 26: app matches run at the app default rate
+            // (60 tps — see GameSession.APP_DEFAULT_TICKS_PER_SECOND).
+            GameSession(
+                db, world, grid, powerEnabled = true,
+                ticksPerSecond = GameSession.APP_DEFAULT_TICKS_PER_SECOND
+            )
+        }
     )
 
     /**
@@ -702,7 +838,6 @@ object EngineLoader {
      */
     fun loadSkirmish(
         source: ArchiveSource,
-        iniExtractDir: File,
         cacheDir: File,
         mapEntryName: String,
         humanKit: zhe.game.FactionKit,
@@ -711,7 +846,7 @@ object EngineLoader {
     ): LoadResult {
         val display = mapEntryName.removeSuffix(".map").removeSuffix(".MAP")
         return loadMatchInternal(
-            source, iniExtractDir, cacheDir, log,
+            source, cacheDir, log,
             mapEntryName = mapEntryName,
             cacheFileName = SceneCache.fileNameForMap(mapEntryName),
             sceneLabel = display,
@@ -723,9 +858,12 @@ object EngineLoader {
                 // Slice 20: on-device matches opt the AI into its
                 // kit's superweapon (final build goal) and research
                 // list; scripted probes keep both off (digest safety).
+                // Slice 26: app matches run at the app default rate
+                // (60 tps — see GameSession.APP_DEFAULT_TICKS_PER_SECOND).
                 GameSession(
                     db, world, grid, humanKit = humanKit, aiKit = aiKit, powerEnabled = true,
-                    aiSuperweapon = true, aiResearchList = aiKit.researchList
+                    aiSuperweapon = true, aiResearchList = aiKit.researchList,
+                    ticksPerSecond = GameSession.APP_DEFAULT_TICKS_PER_SECOND
                 )
             }
         )
@@ -740,7 +878,6 @@ object EngineLoader {
      */
     private fun loadMatchInternal(
         source: ArchiveSource,
-        iniExtractDir: File,
         cacheDir: File,
         log: (String) -> Unit,
         mapEntryName: String,
@@ -780,23 +917,14 @@ object EngineLoader {
 
             // Slice 21: the Community Patch INI layer — detected by
             // base name in either game folder (the layered source
-            // resolves it like every other archive), parsed once here,
-            // and layered over the retail INI by TemplateDb /
-            // TemplateModels below. The layer's documents are held in
-            // memory; the archive handle is released right away.
+            // resolves it like every other archive) and layered over
+            // the retail INI by TemplateDb / TemplateModels below.
+            // Slice 26: the layer is no longer parsed here — parsing
+            // is part of the template load further down, which runs
+            // only on a TemplateStore miss (session-retained and
+            // binary-cached across processes); only the archive's
+            // presence is needed at this point, for the fingerprints.
             val patchArc = ctx.arc(IniPatchLayer.ARCHIVE_BASENAME)
-            val patchLayer = patchArc?.let { arc ->
-                timed(log, "parse Community Patch INI layer") { IniPatchLayer.fromArchive(arc) }
-            }
-            if (patchLayer != null) {
-                log(
-                    "Community Patch: active — ${patchLayer.totalIniEntries} INI entries " +
-                        "layered over retail (${patchLayer.consumedIniEntries} feed the simulation)"
-                )
-            } else {
-                log("Community Patch: absent — retail data")
-            }
-            ctx.evictArc(IniPatchLayer.ARCHIVE_BASENAME)
 
             // Fingerprint of everything the static scene derives from,
             // computed from the archives actually opened (the layered
@@ -828,9 +956,23 @@ object EngineLoader {
             val heightfield = TerrainHeightfield.fromHeightMap(hm)
 
             step = "load INI data"
-            extractIni(inizhArc, iniExtractDir)
-            val db = timed(log, "load INI data (TemplateDb)") { TemplateDb.load(iniExtractDir, patchLayer) }
-            val models = templateModels(iniExtractDir, patchLayer)
+            // Slice 26: one fingerprint over the INI-bearing archives'
+            // entry tables keys both the in-process template retention
+            // and the on-disk binary cache; on a miss the corpus parses
+            // directly from the archive bytes (no disk extraction).
+            val templateFingerprint = TemplateStore.fingerprint(inizhArc, patchArc)
+            val loadedTemplates = templates(templateFingerprint, inizhArc, patchArc, cacheDir, log)
+            val db = loadedTemplates.db
+            val models = loadedTemplates.models
+            if (patchArc != null) {
+                log(
+                    "Community Patch: active — ${loadedTemplates.patchTotalIniEntries} INI entries " +
+                        "layered over retail (${loadedTemplates.patchConsumedIniEntries} feed the simulation)"
+                )
+            } else {
+                log("Community Patch: absent — retail data")
+            }
+            ctx.evictArc(IniPatchLayer.ARCHIVE_BASENAME)
 
             // ---- static scene: disk cache first, full build on a miss ----
             step = "build scene"
@@ -1018,10 +1160,24 @@ object EngineLoader {
     }
 
 
-    /** Flatten INIZH.big's .ini entries into [dir] in the out/extract layout TemplateModels expects. */
-    private fun extractIni(inizh: BigSource, dir: File) {
+    /**
+     * Flatten INIZH.big's .ini entries into [dir] (extract-flattened
+     * names). Slice 26: the match load path no longer calls this —
+     * templates parse directly from the archive's bytes
+     * ([TemplateDb.loadFromArchive]). The one remaining consumer of
+     * an on-disk INI directory is the audio layer
+     * ([zhe.audio.AudioData.load] reads files), so MainActivity's
+     * audio thread populates the directory through here, off the
+     * match critical path. No-op once the directory is populated.
+     */
+    fun populateIniExtract(source: ArchiveSource, dir: File) {
         val existing = dir.listFiles { f -> f.name.endsWith(".ini", ignoreCase = true) }?.size ?: 0
         if (existing >= 100) return
+        val inizh = try {
+            source.openArchive("INIZH.big")
+        } catch (e: Exception) {
+            null
+        } ?: return
         dir.mkdirs()
         for (entry in inizh.entries) {
             if (!entry.name.endsWith(".ini", ignoreCase = true)) continue

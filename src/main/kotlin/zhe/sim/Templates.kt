@@ -1,8 +1,12 @@
 package zhe.sim
 
+import zhe.big.BigEntry
+import zhe.big.BigSource
 import zhe.ini.IniBlock
 import zhe.ini.IniDocument
 import zhe.ini.IniParser
+import zhe.ini.firstIniToken
+import zhe.ini.splitOnWhitespace
 import java.io.File
 
 /**
@@ -630,6 +634,42 @@ class TemplateDb private constructor(
 
     companion object {
         /**
+         * Slice 26: rebuild a database from a [TemplateStore] binary
+         * cache entry — the exact inverse of the store's serializer.
+         * Only the store calls this, after it has verified the entry's
+         * source fingerprint; the parameter list mirrors the private
+         * constructor's, in order.
+         */
+        internal fun restored(
+            objects: Map<String, ObjectTemplate>,
+            weapons: Map<String, WeaponStats>,
+            armors: Map<String, ArmorStats>,
+            locomotors: Map<String, Long>,
+            defaultStartingCash: Int,
+            valuePerSupplyBox: Int,
+            notes: List<String>,
+            productions: ProductionGraph,
+            constructions: ConstructionGraph,
+            research: ResearchGraph,
+            minLowEnergyProductionSpeedTenThousandths: Int,
+            maxLowEnergyProductionSpeedTenThousandths: Int,
+            lowEnergyPenaltyModifierTenThousandths: Int,
+            buildSpeedMilli: Long,
+            minDistFromEdgeOfMapForBuildMilli: Long,
+            allowedHeightVariationForBuildingMilli: Long,
+            supplyBuildBorderMilli: Long
+        ): TemplateDb = TemplateDb(
+            objects, weapons, armors, locomotors,
+            defaultStartingCash, valuePerSupplyBox, notes,
+            productions, constructions, research,
+            minLowEnergyProductionSpeedTenThousandths,
+            maxLowEnergyProductionSpeedTenThousandths,
+            lowEnergyPenaltyModifierTenThousandths,
+            buildSpeedMilli, minDistFromEdgeOfMapForBuildMilli,
+            allowedHeightVariationForBuildingMilli, supplyBuildBorderMilli
+        )
+
+        /**
          * Load from already-parsed documents. [objectDocs] are applied in
          * order; a later document's block replaces an earlier same-named one
          * (the retail "last definition wins" rule — in the extract set the
@@ -656,7 +696,7 @@ class TemplateDb private constructor(
                 val byType = LinkedHashMap<String, Int>()
                 var defaultMult = 10_000
                 for (v in b.fieldAll("armor")) {
-                    val tok = v.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                    val tok = splitOnWhitespace(v)
                     if (tok.size < 2) continue
                     val mult = parsePercentTenThousandths(tok[1])
                     if (tok[0].equals("DEFAULT", ignoreCase = true)) defaultMult = mult
@@ -681,7 +721,7 @@ class TemplateDb private constructor(
                 for (b in doc.blocks("Object")) {
                     val name = b.name ?: continue
                     for (v in b.fieldAll("locomotor")) {
-                        val tok = v.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                        val tok = splitOnWhitespace(v)
                         if (tok.size >= 2 && tok[0].equals("SET_NORMAL", ignoreCase = true)) {
                             objectLocomotors.putIfAbsent(name.lowercase(), tok[1])
                         }
@@ -778,7 +818,7 @@ class TemplateDb private constructor(
                         val cond = ws.field("conditions")?.trim()
                         if (cond != null && !cond.equals("None", ignoreCase = true)) continue
                         for (v in ws.fieldAll("weapon")) {
-                            val tok = v.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                            val tok = splitOnWhitespace(v)
                             if (tok.size >= 2 && tok[0].equals("PRIMARY", ignoreCase = true) &&
                                 !tok[1].equals("None", ignoreCase = true)
                             ) {
@@ -850,7 +890,7 @@ class TemplateDb private constructor(
                         val cond = ws.field("conditions")?.trim()
                         if (cond != null && !cond.equals("None", ignoreCase = true)) continue
                         for (v in ws.fieldAll("weapon")) {
-                            val tok = v.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                            val tok = splitOnWhitespace(v)
                             if (tok.size >= 2 && tok[0].equals("PRIMARY", ignoreCase = true) &&
                                 !tok[1].equals("None", ignoreCase = true)
                             ) { weaponName = tok[1]; break }
@@ -864,14 +904,14 @@ class TemplateDb private constructor(
                         val cond = aset.field("conditions")?.trim()
                         if (cond != null && !cond.equals("None", ignoreCase = true)) continue
                         armorName = aset.field("armor")?.trim()
-                            ?.split(Regex("\\s+"))?.firstOrNull()
+                            ?.let { firstIniToken(it) }
                         if (armorName != null) break
                     }
 
                     // Locomotor = SET_NORMAL <template>.
                     var locoName: String? = null
                     for (v in b.fieldAll("locomotor")) {
-                        val tok = v.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                        val tok = splitOnWhitespace(v)
                         if (tok.size >= 2 && tok[0].equals("SET_NORMAL", ignoreCase = true)) {
                             locoName = tok[1]; break
                         }
@@ -1011,7 +1051,7 @@ class TemplateDb private constructor(
                                             val preMs = raw.field("preattackdelay")
                                                 ?.let { parseLeadingLong(it) } ?: 0L
                                             val betweenTok = raw.field("delaybetweenshots")
-                                                ?.trim()?.split(Regex("\\s+"))
+                                                ?.trim()?.let { splitOnWhitespace(it) }
                                                 ?.mapNotNull { it.substringAfter(':').toLongOrNull() }
                                                 ?: emptyList()
                                             val betweenMs = if (betweenTok.size >= 2) {
@@ -1090,7 +1130,7 @@ class TemplateDb private constructor(
                         repairPercentPerSecondTenThousandths = repairPct,
                         maxHealthMilli = maxHealth,
                         kindOf = b.field("kindof")
-                            ?.split(Regex("\\s+"))?.filter { it.isNotEmpty() }
+                            ?.let { splitOnWhitespace(it) }
                             ?.map { it.uppercase() }?.toSet() ?: emptySet(),
                         weaponName = weaponName,
                         weapon = weapon,
@@ -1331,6 +1371,56 @@ class TemplateDb private constructor(
             val baseCommandSetDoc =
                 pick { it.equals("Data_INI_CommandSet.ini", ignoreCase = true) }?.let { parseFile(it) }
 
+            return assemble(objectDocs, buttonDocs, baseCommandSetDoc, patch) { name ->
+                pick { it.equals(name, ignoreCase = true) }?.let { parseFile(it) }
+            }
+        }
+
+        /**
+         * Slice 26 (old-port adoption 3): the same load as
+         * [load] from an extracted directory, but reading the INI
+         * entries directly from the INI archive's bytes — the
+         * RAMFile pattern of the original engine (one seek + one
+         * full read per entry, parse from memory), with no
+         * extract-to-disk roundabout in the load path. Entry names
+         * are matched by their extract-flattened form (the same
+         * `Data_INI_*.ini` names the directory layout uses), in the
+         * same order, so the assembled database is identical to the
+         * directory load over the same data (proven by test).
+         */
+        fun loadFromArchive(inizh: BigSource, patch: IniPatchLayer? = null): TemplateDb {
+            fun flat(name: String): String = name.replace('\\', '_').replace('/', '_')
+            val iniEntries = inizh.entries
+                .filter { it.name.endsWith(".ini", ignoreCase = true) }
+                .sortedBy { flat(it.name) }
+            fun docOf(entry: BigEntry): IniDocument = IniParser.parse(inizh.extract(entry))
+            fun byName(name: String): IniDocument? =
+                iniEntries.firstOrNull { flat(it.name).equals(name, ignoreCase = true) }
+                    ?.let { docOf(it) }
+
+            val objectDocs = mutableListOf<IniDocument>()
+            byName("Data_INI_Default_Object.ini")?.let { objectDocs += it }
+            iniEntries.filter { flat(it.name).startsWith("Data_INI_Object", ignoreCase = true) }
+                .forEach { objectDocs += docOf(it) }
+
+            val buttonDocs = mutableListOf<IniDocument>()
+            byName("Data_INI_Default_CommandButton.ini")?.let { buttonDocs += it }
+            byName("Data_INI_CommandButton.ini")?.let { buttonDocs += it }
+
+            return assemble(objectDocs, buttonDocs, byName("Data_INI_CommandSet.ini"), patch) { name ->
+                byName(name)
+            }
+        }
+
+        /** The layering + resolution both load routes share. */
+        private fun assemble(
+            objectDocs: MutableList<IniDocument>,
+            buttonDocs: MutableList<IniDocument>,
+            baseCommandSetDoc: IniDocument?,
+            patch: IniPatchLayer?,
+            roleDoc: (String) -> IniDocument?
+        ): TemplateDb {
+
             if (patch != null) {
                 buttonDocs += patch.commandButtonDocs
             }
@@ -1354,22 +1444,15 @@ class TemplateDb private constructor(
 
             return fromDocuments(
                 objectDocs = finalObjectDocs,
-                weaponDoc = patch?.weaponDoc
-                    ?: pick { it.equals("Data_INI_Weapon.ini", ignoreCase = true) }?.let { parseFile(it) },
-                armorDoc = patch?.armorDoc
-                    ?: pick { it.equals("Data_INI_Armor.ini", ignoreCase = true) }?.let { parseFile(it) },
-                locomotorDoc = patch?.locomotorDoc
-                    ?: pick { it.equals("Data_INI_Locomotor.ini", ignoreCase = true) }?.let { parseFile(it) },
-                gameDataDoc = patch?.gameDataDoc
-                    ?: pick { it.equals("Data_INI_GameData.ini", ignoreCase = true) }?.let { parseFile(it) },
+                weaponDoc = patch?.weaponDoc ?: roleDoc("Data_INI_Weapon.ini"),
+                armorDoc = patch?.armorDoc ?: roleDoc("Data_INI_Armor.ini"),
+                locomotorDoc = patch?.locomotorDoc ?: roleDoc("Data_INI_Locomotor.ini"),
+                gameDataDoc = patch?.gameDataDoc ?: roleDoc("Data_INI_GameData.ini"),
                 commandSetDoc = commandSetDoc,
                 commandButtonDocs = buttonDocs,
-                specialPowerDoc = patch?.specialPowerDoc
-                    ?: pick { it.equals("Data_INI_SpecialPower.ini", ignoreCase = true) }?.let { parseFile(it) },
-                objectCreationListDoc = patch?.objectCreationListDoc
-                    ?: pick { it.equals("Data_INI_ObjectCreationList.ini", ignoreCase = true) }?.let { parseFile(it) },
-                upgradeDoc = patch?.upgradeDoc
-                    ?: pick { it.equals("Data_INI_Upgrade.ini", ignoreCase = true) }?.let { parseFile(it) }
+                specialPowerDoc = patch?.specialPowerDoc ?: roleDoc("Data_INI_SpecialPower.ini"),
+                objectCreationListDoc = patch?.objectCreationListDoc ?: roleDoc("Data_INI_ObjectCreationList.ini"),
+                upgradeDoc = patch?.upgradeDoc ?: roleDoc("Data_INI_Upgrade.ini")
             )
         }
 

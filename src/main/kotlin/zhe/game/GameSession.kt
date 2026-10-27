@@ -140,6 +140,26 @@ class GameSession(
         /** Match cap: 60,000 ticks = 33⅓ sim-minutes at the retail rate (the slice-4 cap). */
         const val DEFAULT_MAX_TICKS = 60_000
 
+        /**
+         * Slice 26 (owner's order: «60 فريم افتراضي وتخطي قيود اللعبة
+         * الاصلية» — 60 fps by default, past the original game's
+         * restriction): the tick rate matches started from the
+         * Android app run at. The original game locks simulation to
+         * 30 ticks/sec; the kernel has supported 60 natively since
+         * slice 10 (durations rescale via [zhe.sim.rescaleTicks],
+         * speeds integrate per-second, determinism proven at both
+         * rates), so the app simply chooses the higher rate.
+         *
+         * This is deliberately NOT the constructor default: the
+         * constructor (and [zhe.sim.Simulation]) stays at the retail
+         * [zhe.sim.TICKS_PER_SECOND], because every scripted JVM
+         * probe and standing digest baseline is built on it. Only
+         * the app's session wiring (EngineLoader) passes this
+         * constant; 30 remains selectable by passing
+         * TICKS_PER_SECOND instead.
+         */
+        const val APP_DEFAULT_TICKS_PER_SECOND = 60
+
         /** Factory offset from the start anchor, toward the enemy start (slice-4 arrangement). */
         const val FACTORY_FORWARD_MILLI = 90_000L
 

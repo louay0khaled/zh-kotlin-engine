@@ -162,8 +162,19 @@ class ZhRenderer : GLSurfaceView.Renderer {
      * the context's whole life and nothing ever called
      * glDeleteTextures (the phase-0 audit's top OOM suspect: cycling
      * viewer models or maps accumulated every texture ever shown).
+     *
+     * Slice 26 (owner's headroom order: «خليه ياخذ 2 جيجا ذاكرة لكل
+     * تحميل» — let it take 2 GB per load): this cache's share of the
+     * combined ~2 GB per-load budget is a 1 GiB ceiling (was
+     * 128 MiB). The manifest already requests
+     * android:largeHeap="true" — the maximum heap the device
+     * grants — so the heap was never the binding limit; this
+     * conservative cap was. The ceiling fills only as textures are
+     * actually bound, and LRU eviction stays in force, so a device
+     * that grants less heap degrades instead of dying. 1 GiB holds
+     * the atlas plus ~1000 largest-class or ~4000 modal textures.
      */
-    private val textureCacheByteCap = 128L * 1024 * 1024
+    private val textureCacheByteCap = TEXTURE_CACHE_BYTE_CAP
 
     /** Access-ordered: iteration order is least-recently-used first. GL thread only. */
     private val textureCache = LinkedHashMap<RenderTexture, TextureEntry>(64, 0.75f, true)
@@ -993,6 +1004,9 @@ class ZhRenderer : GLSurfaceView.Renderer {
     }
 
     companion object {
+        /** Slice 26: GL texture residency ceiling — this cache's share of the owner's ~2 GB per-load budget (see the textureCacheByteCap doc and EngineLoader's budget block). */
+        const val TEXTURE_CACHE_BYTE_CAP = 1024L * 1024 * 1024
+
         // "#version" must be the very first bytes of the shader source:
         // strict GLSL drivers reject it on any later line, and a raw string
         // whose content starts on the next line prepends a newline.
