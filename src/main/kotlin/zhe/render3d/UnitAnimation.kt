@@ -44,11 +44,23 @@ import kotlin.math.sqrt
  *    their TURRETEL* descendants above a barrel/muzzle are pitch
  *    joints. The renderer eases them toward the snapshot's target
  *    direction (see [UnitPoseComposer]) — the retail behavior.
- * 3. Wheels/treads are a real convention (TIREnn pivots on 30+
- *    models) but are DEFERRED: the correct spin sign/axis per model
- *    cannot be verified from the data available here, and tread
- *    scroll needs a shader UV channel the instanced program does
- *    not have. Bind-pose wheels are today's behavior, unchanged.
+ * 3. WHEELS (slice 27): TIREnn / WHEEL* pivots are articulation
+ *    joints of their own ([UnitRig.wheelJoints]); the composer
+ *    rotates them about the world axle (+Y in model space) through
+ *    the same bind-conjugation machinery as turret pitch, so the
+ *    spin is correct for any bind orientation the data carries.
+ *    The SIGN is proven, not assumed: a positive rotation about +Y
+ *    moves the wheel's top toward +X, the model's forward — so
+ *    `wheelAngle = distance / radius` with forward distance rolls
+ *    the wheel forward. Each joint's radius is MEASURED at rig
+ *    build from its subtree meshes' bind-pose extents
+ *    ([UnitRig.wheelRadius]). TREAD SCROLL: tracked vehicles have
+ *    no wheel pivots to spin — their motion is a UV offset over
+ *    the track texture, carried as a presentation channel on the
+ *    pose ([zhe.render3d.UnitPose.treadScrollUv], computed by
+ *    [UnitPoseComposer.treadOffset]); the instanced program's
+ *    packed format is unchanged and the GL layer applies the
+ *    offset when app integration lands.
  *
  * THE RIG: a model's meshes are partitioned by their nearest
  * ARTICULATED ancestor pivot (a yaw/pitch joint or a clip-animated
@@ -104,7 +116,11 @@ class UnitRig(
     /** Bind-pose world matrices of every articulated pivot (yaw/pitch/clip), for part math + aiming. */
     val jointBindWorld: Map<Int, Mat4>,
     /** Bind-pose world rotations (quaternions) of every articulated pivot, for aim deltas. */
-    val jointBindWorldQuat: Map<Int, Quat>
+    val jointBindWorldQuat: Map<Int, Quat>,
+    /** Slice 27: wheel joints (TIREnn / WHEEL* pivots) — they spin about the world +Y axle. */
+    val wheelJoints: List<Int> = emptyList(),
+    /** Slice 27: per-wheel-joint radius measured from subtree mesh extents (bind pose, world units). */
+    val wheelRadius: Map<Int, Float> = emptyMap()
 ) {
     /** The body part (meshes with no articulated ancestor), when the model has any. */
     val bodyPart: RigPart? get() = parts.firstOrNull { it.pivotIndex < 0 }
@@ -127,6 +143,7 @@ class UnitRig(
         private val TURRET_NUM = Regex("TURRET\\d+")
         private val TURRETUP_NUM = Regex("TURRETUP\\d+")
         private val TURRETEL_NUM = Regex("TURRETEL\\d*")
+        private val TIRE_NUM = Regex("TIRE\\d+")
 
         /** Weapon-mount pivot name prefixes, as authored across the corpus. */
         private val WEAPON_PREFIXES = listOf("BARREL", "MUZZLE", "WEAPON", "MISSILE", "MISSLERACK", "FIREPOINT")
@@ -138,6 +155,10 @@ class UnitRig(
 
         /** Turret pitch-joint names, as authored: TURRETEL, TURRETELnn. */
         fun isPitchJointName(upperName: String): Boolean = TURRETEL_NUM.matches(upperName)
+
+        /** Wheel-joint names, as authored: TIREnn, plus the WHEEL* family. */
+        fun isWheelJointName(upperName: String): Boolean =
+            TIRE_NUM.matches(upperName) || upperName.startsWith("WHEEL")
 
         private fun isWeaponish(upperName: String): Boolean =
             WEAPON_PREFIXES.any { upperName.startsWith(it) }
@@ -264,6 +285,13 @@ class UnitRig(
                     ancestors(i).any { it in yawSet } &&
                     descendants(i).any { d -> isWeaponish(upper(d)) }
             }
+            // Slice 27: wheel joints. A wheel pivot only counts when
+            // its subtree actually carries geometry (steering-only or
+            // placeholder pivots without meshes would split parts for
+            // nothing — the same test the yaw detection applies).
+            val wheelJoints = (0 until n).filter { i ->
+                isWheelJointName(upper(i)) && descendants(i).any { d -> d in meshPivots }
+            }
             val usableClip = clip?.takeIf { it.channels.isNotEmpty() }
             val clipKind = usableClip?.let { classifyClip(model, it) }
             val clipJoints: Set<Int> = usableClip?.channels?.map { it.pivot }?.toSet() ?: emptySet()
@@ -273,7 +301,7 @@ class UnitRig(
             // Cannon's deployment rig measures 25) for zero motion.
             val clipArticulation: Set<Int> =
                 if (clipKind == ClipKind.UNTRIGGERED) emptySet() else clipJoints
-            val articulated: Set<Int> = yawSet + pitchJoints.toSet() + clipArticulation
+            val articulated: Set<Int> = yawSet + pitchJoints.toSet() + clipArticulation + wheelJoints.toSet()
 
             // Partition: each mesh belongs to its nearest articulated
             // ancestor (or itself); no articulated ancestor = body.
@@ -321,6 +349,34 @@ class UnitRig(
                     jointBindWorldQuat[j] = worldQuat[j] ?: Quat.IDENTITY
                 }
             }
+            // Slice 27: wheel radii, measured from the bind-pose
+            // extents of each wheel joint's subtree meshes: the
+            // farthest vertex distance from the joint's world centre
+            // in the spin plane (XZ — the axle is +Y). Vertices are
+            // pivot-local, so each is placed by its own pivot's bind
+            // world matrix first.
+            val wheelRadius = HashMap<Int, Float>()
+            for (j in wheelJoints) {
+                val centre = bindWorld[j].transformPoint(Vec3(0f, 0f, 0f))
+                val subtree = descendants(j)
+                var best = 0f
+                for (mesh in model.meshes) {
+                    val pi = model.pivotOfMesh[mesh.fullName] ?: continue
+                    if (pi !in subtree) continue
+                    val w = bindWorld[pi]
+                    val pos = mesh.positions
+                    var v = 0
+                    while (v + 2 < pos.size) {
+                        val p = w.transformPoint(Vec3(pos[v], pos[v + 1], pos[v + 2]))
+                        val dx = p.x - centre.x
+                        val dz = p.z - centre.z
+                        val r = sqrt(dx * dx + dz * dz)
+                        if (r > best) best = r
+                        v += 3
+                    }
+                }
+                if (best > 0f) wheelRadius[j] = best
+            }
             return UnitRig(
                 parts = parts,
                 yawJoints = yawJoints,
@@ -329,7 +385,9 @@ class UnitRig(
                 clipKind = clipKind,
                 clipJoints = clipJoints,
                 jointBindWorld = jointBindWorld,
-                jointBindWorldQuat = jointBindWorldQuat
+                jointBindWorldQuat = jointBindWorldQuat,
+                wheelJoints = wheelJoints,
+                wheelRadius = wheelRadius
             )
         }
     }
@@ -376,35 +434,63 @@ object UnitPoseComposer {
     }
 
     /**
+     * Wheel spin angle for a unit that travelled [distance] world
+     * units with wheel radius [radius]: `distance / radius`, sign
+     * positive = forward roll (see the slice-27 note in the file
+     * header for the proof). 0 when the radius is unknown.
+     */
+    fun wheelAngle(distance: Float, radius: Float): Float =
+        if (radius > 0f) distance / radius else 0f
+
+    /**
+     * Tread-scroll UV offset for a tracked unit that travelled
+     * [distance] world units over a track texture that repeats every
+     * [repeatLength] world units: the offset wraps into [0, 1).
+     */
+    fun treadOffset(distance: Float, repeatLength: Float): Float {
+        if (repeatLength <= 0f) return 0f
+        val r = (distance / repeatLength) % 1f
+        return if (r < 0f) r + 1f else r
+    }
+
+    /**
      * The posed pivot list for one unit: the clip pose (when
      * [clipFrame] is non-null and the rig has a clip) with the
      * turret aim overrides applied on top — yaw [yawRad] about world
      * +Z for every yaw joint, elevation [pitchRad] (positive =
-     * muzzle up) for every pitch joint. Angles are MODEL-space:
-     * 0 = the model's bind facing (+X).
+     * muzzle up) for every pitch joint, and (slice 27) wheel spin
+     * [wheelAngleRad] about the world +Y axle for every wheel joint
+     * (positive = forward roll; callers pass
+     * [wheelAngle] of the distance travelled). Angles are
+     * MODEL-space: 0 = the model's bind facing (+X).
      */
     fun posedPivots(
         model: W3dModel,
         rig: UnitRig,
         clipFrame: Float?,
         yawRad: Float,
-        pitchRad: Float
+        pitchRad: Float,
+        wheelAngleRad: Float = 0f
     ): List<W3dPivot> {
         val base = if (clipFrame != null && rig.clip != null) {
             Animator.posedPivots(model, rig.clip, clipFrame, loop = true)
         } else {
             model.pivots
         }
-        if ((yawRad == 0f && pitchRad == 0f) || (rig.yawJoints.isEmpty() && rig.pitchJoints.isEmpty())) {
+        if ((yawRad == 0f && pitchRad == 0f && wheelAngleRad == 0f) ||
+            (rig.yawJoints.isEmpty() && rig.pitchJoints.isEmpty() && rig.wheelJoints.isEmpty())
+        ) {
             return base
         }
         val yawSet = rig.yawJoints.toSet()
         val pitchSet = rig.pitchJoints.toSet()
+        val wheelSet = rig.wheelJoints.toSet()
         val out = ArrayList<W3dPivot>(base.size)
         for ((i, p) in base.withIndex()) {
             val delta = when {
                 i in yawSet && yawRad != 0f -> localDelta(rig, i, WORLD_Z, yawRad)
                 i in pitchSet && pitchRad != 0f -> localDelta(rig, i, WORLD_Y, -pitchRad)
+                i in wheelSet && wheelAngleRad != 0f -> localDelta(rig, i, WORLD_Y, wheelAngleRad)
                 else -> null
             }
             out += if (delta == null) p else p.copy(rotation = (p.rotation * delta).normalized())

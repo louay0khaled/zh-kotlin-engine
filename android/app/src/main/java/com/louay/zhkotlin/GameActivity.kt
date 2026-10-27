@@ -17,7 +17,11 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import zhe.audio.GameAudioFeed
+import zhe.fx.FxEvent
+import zhe.fx.FxWorld
 import zhe.game.GameSession
+import zhe.game.SelectionModel
+import zhe.gui.ResolvedCommandButton
 import zhe.render3d.ClipKind
 import zhe.render3d.InstanceBatch
 import zhe.render3d.InstanceBatchPlanner
@@ -26,6 +30,7 @@ import zhe.render3d.RenderTri
 import zhe.render3d.UnitPose
 import zhe.render3d.UnitPoseComposer
 import zhe.render3d.UnitRig
+import zhe.sim.SimEvent
 import zhe.w3d.Vec3
 import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.math.atan2
@@ -136,6 +141,37 @@ class GameActivity : Activity(), GameInputListener {
     @Volatile
     private var audioDisabled = false
 
+    // ------------------------------------------------------------ parity: FX + ControlBar
+
+    /**
+     * Parity integration: the match's FX world (presentation only —
+     * stepped on the GL thread at a fixed 30 Hz, fed from the kernel's
+     * event log on the loop thread; the two sides meet under [fxLock]
+     * because FxWorld's queue is a plain deque). Null when the match
+     * loaded without FX assets.
+     */
+    private var fxWorld: FxWorld? = null
+    private val fxLock = Any()
+
+    /** Loop-thread cursor over the kernel's append-only event log (the audio feed keeps its own). */
+    private var fxEventCursor = 0
+
+    /** Per-target last tick a DamageFX fired, loop thread only — a hit stream must not stack emitters. */
+    private val lastDamageFxTick = HashMap<Int, Int>()
+
+    /** GL-thread fixed-step accumulator for the FX world. */
+    private var fxLastStepNanos = 0L
+    private var fxAccNanos = 0L
+
+    /** Parity integration: the selection/order model behind the original ControlBar. Loop thread only. */
+    private var selectionModel: SelectionModel? = null
+
+    /** True while a bar button's targeting state is armed (mirrors SelectionModel.hasPendingTarget). */
+    @Volatile
+    private var barArmed = false
+
+    private var controlBarView: ControlBarView? = null
+
     private val hudHandler = Handler(Looper.getMainLooper())
     private var hudTick = 0
     private val hudRunnable = object : Runnable {
@@ -177,6 +213,27 @@ class GameActivity : Activity(), GameInputListener {
         frame.addView(glView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         frame.addView(overlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         root.addView(frame, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // Parity integration: the original ControlBar strip under
+        // the map, when the match loaded its assets. Slot taps route
+        // through the SelectionModel on the loop thread.
+        val cbAssets = bundle.controlBar
+        if (cbAssets != null) {
+            val side = bundle.session.sim.players[bundle.session.human.id]?.faction
+            val bar = ControlBarView(this, cbAssets, cbAssets.modelFor(side))
+            bar.onSlotTap = { slot -> onBarSlotTapped(slot) }
+            bar.onQueueTap = {
+                lastAction = "Queue items can't be cancelled yet — the session exposes the queue read-only."
+                bar.shake()
+            }
+            controlBarView = bar
+            root.addView(
+                bar,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
 
         infoView = TextView(this).apply {
             textSize = 12.5f
@@ -227,6 +284,12 @@ class GameActivity : Activity(), GameInputListener {
         glView.renderer.unitProvider = { buildUnitPlan() }
         matchStartNanos = System.nanoTime()
         glView.renderer.overlayProvider = { buildOverlayTris() }
+        // Parity integration: the FX world + particle provider, and
+        // the selection model behind the ControlBar. Fixed seed: the
+        // FX layer is deterministic presentation, seeded once.
+        fxWorld = bundle.fxAssets?.newWorld(0x5EEDL)
+        glView.renderer.particleProvider = { buildParticleQuads() }
+        selectionModel = SelectionModel(bundle.session)
         glView.renderer.targetX = bundle.humanStartWorld.x
         glView.renderer.targetY = bundle.humanStartWorld.y
         glView.renderer.targetZ = bundle.humanStartWorld.z
@@ -339,6 +402,133 @@ class GameActivity : Activity(), GameInputListener {
     }
 
     /**
+     * Parity integration: feed the FX world from the kernel's event
+     * log — the loop thread walks the same append-only log the audio
+     * feed consumes, with its own cursor, and translates combat
+     * events into FX events at the entities' world positions:
+     * Fire → the weapon's FireFX chain at the shooter (muzzle),
+     * Damage → the victim template's DamageFX chain (throttled per
+     * target — a hit stream must not stack an emitter every tick),
+     * Death → the template's DeathFX chain at its last position.
+     * Positions of dead entities come from the kernel's entity table
+     * (it keeps the dead), exactly like the audio feed's lookups.
+     * Presentation only: nothing here writes back into the session.
+     */
+    private fun drainFx(session: GameSession) {
+        val assets = bundle.fxAssets ?: return
+        val world = fxWorld ?: return
+        val events = session.sim.events
+        fun worldPosOfEntity(id: Int): Vec3? {
+            val e = session.sim.entity(id) ?: return null
+            val wx = e.xMilli / 1000f + bundle.borderWorld
+            val wy = e.yMilli / 1000f + bundle.borderWorld
+            return Vec3(wx, wy, bundle.heightfield.heightAtWorld(wx, wy) + 2f)
+        }
+        while (fxEventCursor < events.size) {
+            val ev = events[fxEventCursor++]
+            when (ev) {
+                is SimEvent.Fire -> {
+                    val pos = worldPosOfEntity(ev.shooterId) ?: continue
+                    val names = assets.weaponFireFx[ev.weaponName.lowercase()] ?: continue
+                    synchronized(fxLock) {
+                        for (n in names) world.enqueue(FxEvent.Muzzle(n, pos))
+                    }
+                }
+                is SimEvent.Damage -> {
+                    val last = lastDamageFxTick[ev.targetId] ?: Int.MIN_VALUE / 2
+                    if (ev.tick - last < 10) continue
+                    val e = session.sim.entity(ev.targetId) ?: continue
+                    val names = assets.templateDamageFx[e.template.name.lowercase()] ?: continue
+                    val pos = worldPosOfEntity(ev.targetId) ?: continue
+                    lastDamageFxTick[ev.targetId] = ev.tick
+                    synchronized(fxLock) {
+                        for (n in names) world.enqueue(FxEvent.Damage(n, pos))
+                    }
+                }
+                is SimEvent.Death -> {
+                    val pos = worldPosOfEntity(ev.entityId) ?: continue
+                    val names = assets.templateDeathFx[ev.templateName.lowercase()] ?: continue
+                    synchronized(fxLock) {
+                        for (n in names) world.enqueue(FxEvent.Death(n, pos))
+                    }
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    /**
+     * Parity integration: step the FX world (fixed 30 Hz presentation
+     * steps, accumulated from the GL frame clock — never the sim's
+     * clock) and build this frame's billboards. Runs on the GL thread
+     * as the renderer's particle provider. Live particles are capped
+     * per frame; the cap drops the tail of the emitter list, it does
+     * not alter the sim.
+     */
+    private fun buildParticleQuads(): List<ParticleQuad> {
+        val world = fxWorld ?: return emptyList()
+        val now = System.nanoTime()
+        if (fxLastStepNanos == 0L) fxLastStepNanos = now
+        fxAccNanos += now - fxLastStepNanos
+        fxLastStepNanos = now
+        val (right, up) = glView.renderer.cameraBasis()
+        val out = ArrayList<ParticleQuad>(256)
+        synchronized(fxLock) {
+            world.drainEvents()
+            val stepNs = 1_000_000_000L / 30
+            var steps = 0
+            while (fxAccNanos >= stepNs && steps < 4) {
+                world.step()
+                fxAccNanos -= stepNs
+                steps++
+            }
+            if (steps == 4) fxAccNanos = 0 // long stall: drop the backlog, don't spiral
+            var count = 0
+            outer@ for (emitter in world.emitters) {
+                val t = emitter.template
+                val tex = bundle.particleTexture(t.particleTexture)
+                val additive = t.shader.contains("ADDITIVE", ignoreCase = true)
+                for (p in emitter.particles) {
+                    if (count >= MAX_PARTICLE_QUADS) break@outer
+                    val (cr, cg, cb) = p.color(t)
+                    val half = p.size / 2f
+                    if (half <= 0f) continue
+                    val cosA = kotlin.math.cos(p.angleZ.toDouble()).toFloat()
+                    val sinA = kotlin.math.sin(p.angleZ.toDouble()).toFloat()
+                    // Billboard corners: the (sx, sy) offset pair is
+                    // rotated by the particle's angleZ in the screen
+                    // plane, then mapped through the camera basis.
+                    fun corner(sx0: Float, sy0: Float): Triple<Float, Float, Float> {
+                        val sx = sx0 * cosA - sy0 * sinA
+                        val sy = sx0 * sinA + sy0 * cosA
+                        return Triple(
+                            p.x + right.x * sx + up.x * sy,
+                            p.y + right.y * sx + up.y * sy,
+                            p.z + right.z * sx + up.z * sy
+                        )
+                    }
+                    val c0 = corner(-half, -half)
+                    val c1 = corner(half, -half)
+                    val c2 = corner(half, half)
+                    val c3 = corner(-half, half)
+                    out += ParticleQuad(
+                        tex,
+                        floatArrayOf(
+                            c0.first, c0.second, c0.third,
+                            c1.first, c1.second, c1.third,
+                            c2.first, c2.second, c2.third,
+                            c3.first, c3.second, c3.third
+                        ),
+                        cr, cg, cb, p.alpha(t), additive
+                    )
+                    count++
+                }
+            }
+        }
+        return out
+    }
+
+    /**
      * Slice 19: the human faction's music track. The JVM engine has
      * no MP3 decoder, so the track's bytes are written once to an
      * app-private cache file and played with MediaPlayer (the
@@ -446,6 +636,14 @@ class GameActivity : Activity(), GameInputListener {
                             }
                             audioPlayer = null
                         }
+                        // Parity integration: FX is decoration too —
+                        // a failure drops the layer, never the match.
+                        try {
+                            drainFx(session)
+                        } catch (e: Exception) {
+                            CrashTrap.recordNonFatal(e, "fx drain (fx disabled)")
+                            fxWorld = null
+                        }
                         if (session.isOver) {
                             lastAction = when (session.outcome()) {
                                 GameSession.Outcome.HUMAN_WON -> "VICTORY — the GLA base is destroyed."
@@ -497,6 +695,10 @@ class GameActivity : Activity(), GameInputListener {
 
         /** Accumulated FIRE_SPIN clip phase, in clip frames. */
         var spinFrame: Float = 0f
+
+        /** Parity integration: presentation odometer (world units travelled) + last world position. */
+        var odometer: Float = 0f
+        var lastWp: Vec3? = null
     }
 
     private val animStates = HashMap<Int, EntityAnim>()
@@ -561,27 +763,58 @@ class GameActivity : Activity(), GameInputListener {
             } else {
                 null
             }
+            // Parity integration: the presentation odometer — distance
+            // travelled, accumulated from world positions (never from
+            // sim state; the snapshot stays read-only). It drives the
+            // wheel spin and the tread-scroll channel below.
+            val st = animStates.getOrPut(ev.id) { EntityAnim() }
+            val prevWp = st.lastWp
+            if (prevWp != null) {
+                st.odometer += hypot(
+                    (wp.x - prevWp.x).toDouble(), (wp.y - prevWp.y).toDouble()
+                ).toFloat()
+            }
+            st.lastWp = wp
+            val tread = UnitPoseComposer.treadOffset(st.odometer, TREAD_REPEAT_WORLD)
+            // Parity integration: condition states — a damaged or
+            // under-construction entity whose state model resolves
+            // draws the STATE model (unrigged: the state variants are
+            // whole models in the data) instead of the default one.
+            val csKey = conditionStateKey(ev)
+            if (csKey != null) {
+                poses += UnitPose(csKey, wp, ev.facingRad, partMatrix = scaleMat, treadScrollUv = tread)
+                continue
+            }
             val rig = bundle.rigFor(ev.templateName)
             val model = if (rig != null && rig.hasArticulation) bundle.model3dFor(ev.templateName) else null
             if (rig == null || model == null || !rig.hasArticulation) {
-                poses += UnitPose(ev.templateName, wp, ev.facingRad, partMatrix = scaleMat)
+                poses += UnitPose(ev.templateName, wp, ev.facingRad, partMatrix = scaleMat, treadScrollUv = tread)
                 continue
             }
             anyRigged = true
-            val st = animStates.getOrPut(ev.id) { EntityAnim() }
             updateAim(ev, rig, wp, st, dtSec)
             val clipFrame = clipFrameFor(rig, ev, snap, st, dtSec, elapsedSec)
-            val posed = UnitPoseComposer.posedPivots(model, rig, clipFrame, st.yaw, st.pitch)
+            // Parity integration: wheel spin — one angle for all wheel
+            // joints (the composer's contract), from the odometer and
+            // the rig's median measured wheel radius.
+            val wheelAngleRad = if (rig.wheelJoints.isEmpty()) {
+                0f
+            } else {
+                val radii = rig.wheelRadius.values.sorted()
+                val median = if (radii.isEmpty()) 0f else radii[radii.size / 2]
+                UnitPoseComposer.wheelAngle(st.odometer, median)
+            }
+            val posed = UnitPoseComposer.posedPivots(model, rig, clipFrame, st.yaw, st.pitch, wheelAngleRad)
             val rel = UnitPoseComposer.partMatrices(model, rig, posed)
             if (rig.bodyPart != null) {
-                poses += UnitPose(rig.partKey(ev.templateName, -1), wp, ev.facingRad, partMatrix = scaleMat)
+                poses += UnitPose(rig.partKey(ev.templateName, -1), wp, ev.facingRad, partMatrix = scaleMat, treadScrollUv = tread)
             }
             for (part in rig.movingParts) {
                 val m = rel[part.pivotIndex] ?: continue
                 // The construction Z-scale composes outside the part's
                 // own pose so the whole model grows from the ground.
                 val composed = if (scaleMat != null) scaleMat * m else m
-                poses += UnitPose(rig.partKey(ev.templateName, part.pivotIndex), wp, ev.facingRad, partMatrix = composed)
+                poses += UnitPose(rig.partKey(ev.templateName, part.pivotIndex), wp, ev.facingRad, partMatrix = composed, treadScrollUv = tread)
             }
         }
         if (snap !== planCacheFor) animStates.keys.retainAll(aliveIds)
@@ -590,6 +823,39 @@ class GameActivity : Activity(), GameInputListener {
         planCacheFor = snap
         planCache = plan
         return plan
+    }
+
+    /**
+     * Parity integration: the condition-state geometry key for one
+     * entity ("cs:<model name>"), or null to draw the default model.
+     * The condition set comes from the snapshot only: health at or
+     * below half → DAMAGED, at or below a quarter → REALLYDAMAGED
+     * (presentation thresholds; retail derives them from each Body
+     * module's own percentages, which the loaded template data does
+     * not carry), and a structure being raised → the construction
+     * triple. The state must resolve through the game's own tables
+     * AND to a model file that exists — every failure falls back to
+     * the default model, exactly as before this wiring.
+     */
+    private fun conditionStateKey(ev: GameSession.EntityView): String? {
+        val assets = bundle.fxAssets ?: return null
+        val conditions = HashSet<String>()
+        if (ev.constructionPermille in 0..999) {
+            conditions += "AWAITING_CONSTRUCTION"
+            conditions += "PARTIALLY_CONSTRUCTED"
+            conditions += "ACTIVELY_BEING_CONSTRUCTED"
+        } else if (ev.healthPermille in 1..250) {
+            conditions += "REALLYDAMAGED"
+        } else if (ev.healthPermille in 251..500) {
+            conditions += "DAMAGED"
+        }
+        if (conditions.isEmpty()) return null
+        val state = assets.conditionStates.stateFor(ev.templateName, conditions) ?: return null
+        val modelName = state.modelName ?: return null
+        val base = bundle.baseModelNameOf(ev.templateName)
+        if (base != null && base.equals(modelName, ignoreCase = true)) return null
+        if (bundle.modelForModelName(modelName) == null) return null
+        return "cs:$modelName"
     }
 
     /**
@@ -701,6 +967,12 @@ class GameActivity : Activity(), GameInputListener {
 
         /** Aim point lift above the target's ground point (world units). */
         const val TARGET_AIM_LIFT = 1.5f
+
+        /** Parity integration: world units per tread-texture repeat (presentation constant). */
+        const val TREAD_REPEAT_WORLD = 10f
+
+        /** Parity integration: per-frame billboard cap for the FX layer. */
+        const val MAX_PARTICLE_QUADS = 2000
         const val MIN_PITCH_RAD = -0.2f
         const val MAX_PITCH_RAD = 1.1f
     }
@@ -884,6 +1156,26 @@ class GameActivity : Activity(), GameInputListener {
             requestPanelRefresh()
             return
         }
+        // Parity integration: a bar button's armed targeting state
+        // completes on this tap, through the SelectionModel.
+        if (barArmed) {
+            barArmed = false
+            pendingCommands += {
+                val sm = selectionModel
+                if (sm != null) {
+                when (val r = sm.issueTarget(mx, my)) {
+                    is SelectionModel.OrderResult.Applied ->
+                        lastAction = "Order placed."
+                    is SelectionModel.OrderResult.Rejected ->
+                        lastAction = r.reason
+                    is SelectionModel.OrderResult.Unsupported ->
+                        lastAction = "Not supported yet — ${r.reason}"
+                }
+                }
+                requestPanelRefresh()
+            }
+            return
+        }
         // Nearest entity (any owner) whose body covers the tap point.
         var hit: GameSession.EntityView? = null
         var bestD2 = Long.MAX_VALUE
@@ -1051,8 +1343,102 @@ class GameActivity : Activity(), GameInputListener {
         val selectedId: Int = -1
     )
 
+    /** The bar page as last computed on the loop thread (slot → button), for tap routing. */
+    @Volatile
+    private var currentBarButtons: Map<Int, ResolvedCommandButton> = emptyMap()
+
+    /**
+     * Parity integration: recompute the ControlBar's contents on the
+     * loop thread (the SelectionModel syncs to the activity's
+     * selection, resolves the primary's page, and reads the primary
+     * factory's queue), then hand the immutable result to the view.
+     * The armed mirror follows the model: a selection change that
+     * drops the armed primary cancels the pending target there, and
+     * [barArmed] follows it here.
+     */
+    private fun refreshBar() {
+        val bar = controlBarView ?: return
+        val assets = bundle.controlBar ?: return
+        val sm = selectionModel ?: return
+        pendingCommands += {
+            val snap = latest
+            if (snap != null) {
+            sm.select(snap, selection)
+            sm.prune(snap)
+            barArmed = sm.hasPendingTarget
+            val page = sm.barPage(assets.commandResolver, snap)
+            val buttons = page?.buttons?.associateBy { it.slot } ?: emptyMap()
+            currentBarButtons = buttons
+            val primary = sm.primary(snap)
+            val queue = if (primary != null && primary.isStructure) {
+                try {
+                    bundle.session.factoryQueue(primary.id)
+                } catch (e: Exception) {
+                    emptyList()
+                }
+            } else {
+                emptyList()
+            }
+            val armedSlot = if (barArmed) {
+                page?.buttons?.firstOrNull { it.def.name == sm.pendingButton?.def?.name }?.slot ?: -1
+            } else {
+                -1
+            }
+            bar.setData(
+                buttons = buttons,
+                queue = queue,
+                money = "$" + snap.human.cash,
+                power = "${snap.human.powerProduced}/${snap.human.powerUsed}",
+                primary = primary?.templateName ?: "",
+                armed = armedSlot
+            )
+            }
+        }
+    }
+
+    /**
+     * Parity integration: one command-slot tap. The press itself
+     * runs on the loop thread through the SelectionModel — immediate
+     * buttons dispatch now (produce / research / stop / cancel),
+     * targeting buttons arm and complete on the next map tap, and
+     * unsupported kinds come back as a status line + a bar shake,
+     * never a fake success.
+     */
+    private fun onBarSlotTapped(slot: Int) {
+        val button = currentBarButtons[slot]
+        if (button == null) {
+            lastAction = "Empty command slot."
+            return
+        }
+        pendingCommands += {
+            val snap = latest
+            val sm = selectionModel
+            if (snap != null && sm != null) {
+            sm.select(snap, selection)
+            when (val r = sm.pressButton(button, snap)) {
+                is SelectionModel.PressResult.Applied ->
+                    lastAction = "${button.label} — done."
+                is SelectionModel.PressResult.Armed -> {
+                    barArmed = true
+                    lastAction = "${button.label} — tap the target on the map."
+                }
+                is SelectionModel.PressResult.Rejected -> {
+                    lastAction = "${button.label}: ${r.reason}"
+                    controlBarView?.shake()
+                }
+                is SelectionModel.PressResult.Unsupported -> {
+                    lastAction = "${button.label}: not supported yet — ${r.reason}"
+                    controlBarView?.shake()
+                }
+            }
+            }
+            requestPanelRefresh()
+        }
+    }
+
     /** Compute panel contents on the loop thread (it owns the session), then render on the UI thread. */
     private fun requestPanelRefresh() {
+        refreshBar()
         if (!::bundle.isInitialized) return
         val session = bundle.session
         pendingCommands += {

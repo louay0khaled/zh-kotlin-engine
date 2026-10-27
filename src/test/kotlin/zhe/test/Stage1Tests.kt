@@ -117,12 +117,16 @@ fun runAllTests() {
     testPatchLayer()
     println("== GUI .wnd PARSER (stage 4 slice 22: original GUI foundation) ==")
     testGui()
+    println("== CONTROL BAR + COMMAND SETS + SELECTION (parity slice, Track B) ==")
+    testControlBar()
     println("== SHELL-FIRST STARTUP CONTRACT (stage 4 slice 25) ==")
     testShellFlow()
     println("== TEMPLATE STORE BINARY CACHE (stage 4 slice 26) ==")
     testTemplateStore()
     println("== APP DEFAULTS (stage 4 slice 26: 60 tps app rate) ==")
     testAppDefaults()
+    println("== FX: PARTICLES + FXLISTS + CONDITION STATES + WHEELS (stage 4 slice 27) ==")
+    testFx()
     if (!Check.summary()) exitProcess(1)
 }
 

@@ -63,7 +63,18 @@ class UnitPose(
      * [templateKey]) at the same 19 floats. Null = the whole unit's
      * bind-pose body, exactly the slice-14 behavior.
      */
-    val partMatrix: Mat4? = null
+    val partMatrix: Mat4? = null,
+    /**
+     * Slice 27: tread-scroll UV offset in [0, 1) for tracked units —
+     * the presentation channel that replaces wheel spin for vehicles
+     * whose motion is a scrolling track texture. Computed by the
+     * caller from distance travelled
+     * ([UnitPoseComposer.treadOffset]); the planner's packed instance
+     * format is unchanged, and the GL layer adds this offset to the
+     * track meshes' V coordinate when app integration lands. 0 = no
+     * scroll (the slice-14 behavior for every existing caller).
+     */
+    val treadScrollUv: Float = 0f
 ) {
     companion object {
         const val WHITE_TINT: Int = 0xFFFFFF

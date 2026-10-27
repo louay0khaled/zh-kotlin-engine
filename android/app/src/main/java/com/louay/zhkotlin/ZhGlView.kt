@@ -23,6 +23,22 @@ import kotlin.math.sin
 import kotlin.math.tan
 
 /**
+ * Parity integration: one camera-facing particle billboard, built by
+ * the game activity from the FX sim's live particles. [corners] is 4
+ * world-space corners (xyz each) in bottom-left, bottom-right,
+ * top-right, top-left order; the renderer pairs them with UVs
+ * (0,0) (1,0) (1,1) (0,1). Color/alpha are the particle's sampled
+ * keyframe values at its current age; [additive] selects the blend
+ * bucket (the template's ADDITIVE shader family).
+ */
+class ParticleQuad(
+    val texture: RenderTexture?,
+    val corners: FloatArray,
+    val r: Float, val g: Float, val b: Float, val a: Float,
+    val additive: Boolean
+)
+
+/**
  * Slice 9 GL renderer: the engine's RenderTri world (the same triangles
  * the JVM software rasterizer draws) uploaded to OpenGL ES 3.0.
  *
@@ -97,6 +113,41 @@ class ZhRenderer : GLSurfaceView.Renderer {
     @Volatile
     var overlayProvider: (() -> List<RenderTri>)? = null
 
+    /**
+     * Parity integration: live particle billboards from the FX sim,
+     * built per frame by the game activity (GL thread). Drawn after
+     * the overlay with the dedicated particle program (no lighting —
+     * the templates' colors are authored final), depth-tested but
+     * not depth-writing, in two blend buckets (additive / alpha).
+     */
+    @Volatile
+    var particleProvider: (() -> List<ParticleQuad>)? = null
+
+    /**
+     * The camera's right and up vectors in world space, for billboard
+     * construction on the activity side. Derived from the same
+     * azimuth/elevation the view matrix uses (world up = +Z).
+     */
+    fun cameraBasis(): Pair<zhe.w3d.Vec3, zhe.w3d.Vec3> {
+        val az = Math.toRadians(azimuthDeg.toDouble())
+        val el = Math.toRadians(elevationDeg.toDouble())
+        // Forward: from the eye toward the target.
+        val fx = (-cos(el) * cos(az)).toFloat()
+        val fy = (-cos(el) * sin(az)).toFloat()
+        val fz = (-sin(el)).toFloat()
+        // Right = forward x worldUp(0,0,1) = (fy, -fx, 0), normalized.
+        var rx = fy
+        var ry = -fx
+        var rz = 0f
+        val rl = Math.sqrt((rx * rx + ry * ry + rz * rz).toDouble()).toFloat()
+        if (rl > 1e-6f) { rx /= rl; ry /= rl; rz /= rl }
+        // Up = right x forward.
+        val ux = ry * fz - rz * fy
+        val uy = rz * fx - rx * fz
+        val uz = rx * fy - ry * fx
+        return zhe.w3d.Vec3(rx, ry, rz) to zhe.w3d.Vec3(ux, uy, uz)
+    }
+
     /** Slice 14: per-frame counters (fps / tris / draws / upload bytes) for the game HUD. */
     val frameStats = FrameStats()
 
@@ -129,6 +180,11 @@ class ZhRenderer : GLSurfaceView.Renderer {
     private var uInstTex = 0
     private var uInstLightDir = 0
     private var uInstAlphaCutoff = 0
+    private var particleProgram = 0
+    private var uParticleMvp = 0
+    private var uParticleTex = 0
+    private var particleVao = 0
+    private var particleVbo = 0
 
     /** GL_TEXTURE_MAX_ANISOTROPY_EXT value to apply (0 = extension absent). */
     private var maxAniso = 0f
@@ -334,6 +390,9 @@ class ZhRenderer : GLSurfaceView.Renderer {
         uInstTex = GLES30.glGetUniformLocation(instProgram, "uTex")
         uInstLightDir = GLES30.glGetUniformLocation(instProgram, "uLightDir")
         uInstAlphaCutoff = GLES30.glGetUniformLocation(instProgram, "uAlphaCutoff")
+        particleProgram = buildProgram(PARTICLE_VERTEX_SHADER, PARTICLE_FRAGMENT_SHADER)
+        uParticleMvp = GLES30.glGetUniformLocation(particleProgram, "uMvp")
+        uParticleTex = GLES30.glGetUniformLocation(particleProgram, "uTex")
         whiteTexture = uploadTexture(1, 1, intArrayOf(0xFFFFFFFF.toInt()))
         // The old context is dead: its texture ids are gone with it,
         // so this is bookkeeping only (no glDeleteTextures against a
@@ -353,6 +412,12 @@ class ZhRenderer : GLSurfaceView.Renderer {
         val vboArr = IntArray(1)
         GLES30.glGenBuffers(1, vboArr, 0)
         dynamicVbo = vboArr[0]
+        val pVaoArr = IntArray(1)
+        GLES30.glGenVertexArrays(1, pVaoArr, 0)
+        particleVao = pVaoArr[0]
+        val pVboArr = IntArray(1)
+        GLES30.glGenBuffers(1, pVboArr, 0)
+        particleVbo = pVboArr[0]
         startNanos = System.nanoTime()
     }
 
@@ -426,6 +491,11 @@ class ZhRenderer : GLSurfaceView.Renderer {
                     useMainProgram(mvp)
                     drawDynamic(tris)
                 }
+            }
+            val particles = particleProvider
+            if (particles != null) {
+                val quads = particles()
+                if (quads.isNotEmpty()) drawParticles(quads, mvp)
             }
         } else if (dynamicProvider != null) {
             val tris = dynamicProvider!!()
@@ -678,6 +748,77 @@ class ZhRenderer : GLSurfaceView.Renderer {
      * [InstanceBatchPlanner.INSTANCE_BYTES] per unit), and draw each
      * texture group instanced.
      */
+    /**
+     * Parity integration: draw one frame of particle billboards.
+     * Grouped by (texture, additive) so each group is one buffer
+     * upload + one draw; interleaved layout pos(3) uv(2) color(4).
+     * Blending is the templates' own family: ADDITIVE shaders use
+     * (SRC_ALPHA, ONE), the ALPHA/ALPHA_TEST family uses
+     * (SRC_ALPHA, ONE_MINUS_SRC_ALPHA). Depth test stays on, depth
+     * writes go off (soft particles must not occlude each other).
+     */
+    private fun drawParticles(quads: List<ParticleQuad>, mvp: FloatArray) {
+        val byKey = LinkedHashMap<Pair<RenderTexture?, Boolean>, MutableList<ParticleQuad>>()
+        for (q in quads) byKey.getOrPut(q.texture to q.additive) { mutableListOf() } += q
+        GLES30.glUseProgram(particleProgram)
+        GLES30.glUniformMatrix4fv(uParticleMvp, 1, false, mvp, 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glUniform1i(uParticleTex, 0)
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glDepthMask(false)
+        GLES30.glBindVertexArray(particleVao)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, particleVbo)
+        val stride = 9 * 4
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, stride, 0)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, stride, 3 * 4)
+        GLES30.glEnableVertexAttribArray(2)
+        GLES30.glVertexAttribPointer(2, 4, GLES30.GL_FLOAT, false, stride, 5 * 4)
+        val uvs = floatArrayOf(0f, 0f, 1f, 0f, 1f, 1f, 0f, 1f)
+        val order = intArrayOf(0, 1, 2, 0, 2, 3)
+        for ((key, group) in byKey) {
+            val (tex, additive) = key
+            if (additive) {
+                GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE)
+            } else {
+                GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+            }
+            GLES30.glBindTexture(
+                GLES30.GL_TEXTURE_2D,
+                if (tex == null) whiteTexture else textureFor(tex)
+            )
+            val data = FloatArray(group.size * 6 * 9)
+            var o = 0
+            for (q in group) {
+                for (vi in order) {
+                    val c = vi * 3
+                    data[o++] = q.corners[c]
+                    data[o++] = q.corners[c + 1]
+                    data[o++] = q.corners[c + 2]
+                    data[o++] = uvs[vi * 2]
+                    data[o++] = uvs[vi * 2 + 1]
+                    data[o++] = q.r
+                    data[o++] = q.g
+                    data[o++] = q.b
+                    data[o++] = q.a
+                }
+            }
+            val buf = ByteBuffer.allocateDirect(data.size * 4)
+                .order(ByteOrder.nativeOrder()).asFloatBuffer()
+            buf.put(data)
+            buf.position(0)
+            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, data.size * 4, buf, GLES30.GL_DYNAMIC_DRAW)
+            frameCounters.uploaded(data.size * 4)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, group.size * 6)
+            frameCounters.triangles += group.size * 2
+            frameCounters.drawCalls++
+        }
+        GLES30.glBindVertexArray(0)
+        GLES30.glDepthMask(true)
+        GLES30.glDisable(GLES30.GL_BLEND)
+    }
+
     private fun drawInstancedUnits(batches: List<InstanceBatch>, mvp: FloatArray) {
         val resolver = unitGeometry ?: return
         if (batches.isEmpty()) return
@@ -1076,6 +1217,34 @@ class ZhRenderer : GLSurfaceView.Renderer {
                 vec4 tex = texture(uTex, vUv);
                 if (uAlphaCutoff > 0.0 && tex.a < uAlphaCutoff) discard;
                 fragColor = vec4(tex.rgb * vColor * shade, tex.a);
+            }
+        """.trimIndent()
+
+        // Parity integration: the particle program — no lighting (the
+        // templates' color/alpha keyframes are authored final values),
+        // per-vertex RGBA so each particle fades along its own track.
+        private val PARTICLE_VERTEX_SHADER = """#version 300 es
+            layout(location = 0) in vec3 aPos;
+            layout(location = 1) in vec2 aUv;
+            layout(location = 2) in vec4 aColor;
+            uniform mat4 uMvp;
+            out vec2 vUv;
+            out vec4 vColor;
+            void main() {
+                vUv = aUv;
+                vColor = aColor;
+                gl_Position = uMvp * vec4(aPos, 1.0);
+            }
+        """.trimIndent()
+
+        private val PARTICLE_FRAGMENT_SHADER = """#version 300 es
+            precision mediump float;
+            uniform sampler2D uTex;
+            in vec2 vUv;
+            in vec4 vColor;
+            out vec4 fragColor;
+            void main() {
+                fragColor = texture(uTex, vUv) * vColor;
             }
         """.trimIndent()
 

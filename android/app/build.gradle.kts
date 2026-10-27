@@ -64,6 +64,7 @@ android {
                 "../../src/main/kotlin/zhe/audio",
                 "../../src/main/kotlin/zhe/big",
                 "../../src/main/kotlin/zhe/dds",
+                "../../src/main/kotlin/zhe/fx",
                 "../../src/main/kotlin/zhe/game",
                 "../../src/main/kotlin/zhe/gui",
                 "../../src/main/kotlin/zhe/ini",

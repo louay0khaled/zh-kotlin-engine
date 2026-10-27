@@ -6,7 +6,12 @@ import android.provider.DocumentsContract
 import zhe.big.BigArchive
 import zhe.big.BigSource
 import zhe.big.StreamedBigArchive
+import zhe.fx.FxListDb
+import zhe.fx.FxReferences
+import zhe.fx.FxWorld
+import zhe.fx.ParticleSystemDb
 import zhe.game.GameSession
+import zhe.ini.IniParser
 import zhe.map.ZhMap
 import zhe.render3d.Animator
 import zhe.render3d.HouseColor
@@ -20,6 +25,7 @@ import zhe.render3d.TemplateModels
 import zhe.render3d.TerrainBaker
 import zhe.render3d.TerrainHeightfield
 import zhe.render3d.TerrainTextureSet
+import zhe.render3d.TemplateConditionStates
 import zhe.render3d.TextureLibrary
 import zhe.render3d.UnitRig
 import zhe.render3d.W3dAnimation
@@ -380,6 +386,33 @@ class LayeredSource(
 private const val MODEL_CACHE_CAP = 2048
 private const val PART_CACHE_CAP = 4096
 
+/**
+ * Parity integration: the FX layer's data for one INI fingerprint —
+ * the particle-system and FXList databases, the per-weapon FireFX /
+ * detonation chains and the per-template Death/Damage FX chains
+ * (resolved once through [FxReferences] over the Weapon/Object
+ * blocks), and the condition-state tables the renderer swaps models
+ * through. Built from the INI archive's own bytes alongside the
+ * template load and retained per fingerprint like it; everything
+ * here is presentation data — the kernel never sees it.
+ */
+class FxAssets(
+    val particleDb: ParticleSystemDb,
+    val fxListDb: FxListDb,
+    /** Weapon name (lowercase) -> its FireFX list names, in authored order. */
+    val weaponFireFx: Map<String, List<String>>,
+    /** Weapon name (lowercase) -> its ProjectileDetonationFX list names. */
+    val weaponDetonationFx: Map<String, List<String>>,
+    /** Template name (lowercase) -> its DeathFX list names. */
+    val templateDeathFx: Map<String, List<String>>,
+    /** Template name (lowercase) -> its DamageFX list names. */
+    val templateDamageFx: Map<String, List<String>>,
+    val conditionStates: TemplateConditionStates
+) {
+    /** A fresh, empty FX world for one match (emitters are match state, never shared). */
+    fun newWorld(seed: Long): FxWorld = FxWorld(particleDb, fxListDb, seed)
+}
+
 class GameBundle(
     val session: GameSession,
     val staticTris: List<RenderTri>,
@@ -396,7 +429,11 @@ class GameBundle(
     /** Slice 18: the match title the game screen shows (e.g. "Skirmish — Alpine Assault"). */
     val matchTitle: String = "Skirmish — Tournament Tundra",
     /** Slice 18: the match subtitle the game screen shows (e.g. "China (you) vs GLA (AI) — from scratch"). */
-    val matchDetail: String = "America (you) vs GLA (AI)"
+    val matchDetail: String = "America (you) vs GLA (AI)",
+    /** Parity integration: FX data + condition states for this match's INI layer (null = FX off). */
+    val fxAssets: FxAssets? = null,
+    /** Parity integration: the original ControlBar's assets (null = bar not built). */
+    val controlBar: ControlBarAssets? = null
 ) {
     /**
      * Phase 1: LRU bounds for the two re-resolvable caches below.
@@ -459,6 +496,46 @@ class GameBundle(
         val ref = models.baseModelOf(templateName) ?: return null
         val data = buildModelRenderData(ex.model, libraries, ref.treeTextureName)
         return if (data.completeMeshCount == 0) null else data
+    }
+
+    /** The template's base (default-state) W3D model name, for condition-state comparison. */
+    fun baseModelNameOf(templateName: String): String? = models.baseModelOf(templateName)?.modelName
+
+    private val stateModelCache = HashMap<String, ModelRenderData?>()
+
+    /**
+     * Parity integration: render data for an arbitrary W3D model NAME
+     * (a condition-state variant like AVHUMMER_D), resolved through
+     * the same archive + texture-library chain as template models.
+     * Null when the model file is absent or has no complete mesh —
+     * callers fall back to the base model.
+     */
+    fun modelForModelName(modelName: String): ModelRenderData? = synchronized(stateModelCache) {
+        if (stateModelCache.containsKey(modelName)) return stateModelCache[modelName]
+        val found = w3dArchives.firstNotNullOfOrNull { SceneBuilder.findModelBytes(it, modelName) }
+        val data = if (found == null) {
+            null
+        } else {
+            try {
+                val model = W3dGeometryExtractor.extract(found.first, found.second)
+                buildModelRenderData(model, libraries, null)
+                    .takeIf { it.completeMeshCount > 0 }
+            } catch (e: Exception) {
+                null
+            }
+        }
+        stateModelCache[modelName] = data
+        data
+    }
+
+    private val particleTextureCache = HashMap<String, RenderTexture?>()
+
+    /** A particle template's texture by authored file name (e.g. "EXSmoke.tga"), via the model texture libraries. */
+    fun particleTexture(textureName: String): RenderTexture? = synchronized(particleTextureCache) {
+        if (particleTextureCache.containsKey(textureName)) return particleTextureCache[textureName]
+        val tex = libraries.firstNotNullOfOrNull { it.resolve(textureName) }
+        particleTextureCache[textureName] = tex
+        tex
     }
 
     // ------------------------------------------------------------ slice 16: rigs + part geometry
@@ -549,6 +626,9 @@ class GameBundle(
      * model space; the composer's delta matrix moves them per frame.
      */
     fun geometryFor(key: String): ModelRenderData? {
+        // Parity integration: a condition-state model ("cs:<W3D model
+        // name>") resolves by model name, not by template.
+        if (key.startsWith("cs:")) return modelForModelName(key.substring(3))
         val hash = key.indexOf('#')
         if (hash < 0) return modelFor(key)
         return synchronized(partCache) {
@@ -654,6 +734,85 @@ object EngineLoader {
         templatesCache = loaded
         templatesCacheKey = fingerprint
         return loaded
+    }
+
+    private var fxAssetsCacheKey: String? = null
+    private var fxAssetsCache: FxAssets? = null
+
+    /**
+     * Parity integration: the FX layer for one INI fingerprint,
+     * retained per process like the template layer (its Object-doc
+     * parse happens once, not per match). Parsed straight from the
+     * INI archive's bytes, mirroring [TemplateDb.loadFromArchive]'s
+     * entry selection; the Community Patch layer is NOT applied to
+     * these presentation tables (retail route) — a declared limit.
+     * Any failure degrades to null (FX off), never a failed match.
+     */
+    private fun fxAssets(
+        fingerprint: String,
+        inizhArc: BigSource,
+        log: (String) -> Unit
+    ): FxAssets? {
+        if (fxAssetsCacheKey == fingerprint) return fxAssetsCache
+        val built = try {
+            timed(log, "load FX data (particles + FXList + condition states)") {
+                fun flat(name: String): String = name.replace('\\', '_').replace('/', '_')
+                val iniEntries = inizhArc.entries
+                    .filter { it.name.endsWith(".ini", ignoreCase = true) }
+                    .sortedBy { flat(it.name) }
+                fun docOf(name: String) =
+                    iniEntries.firstOrNull { flat(it.name).equals(name, ignoreCase = true) }
+                        ?.let { IniParser.parse(inizhArc.extract(it)) }
+                val particleDb = ParticleSystemDb.fromDocuments(
+                    listOfNotNull(docOf("Data_INI_ParticleSystem.ini"))
+                )
+                val fxListDb = FxListDb.fromDocuments(
+                    listOfNotNull(docOf("Data_INI_FXList.ini"))
+                )
+                val objectDocs = ArrayList<zhe.ini.IniDocument>()
+                docOf("Data_INI_Default_Object.ini")?.let { objectDocs += it }
+                iniEntries.filter { flat(it.name).startsWith("Data_INI_Object", ignoreCase = true) }
+                    .forEach { e -> try { objectDocs += IniParser.parse(inizhArc.extract(e)) } catch (x: Exception) { } }
+                // Weapon chains: FireFX (muzzle) + ProjectileDetonationFX.
+                val weaponFire = HashMap<String, List<String>>()
+                val weaponDetonation = HashMap<String, List<String>>()
+                docOf("Data_INI_Weapon.ini")?.let { weaponDoc ->
+                    for (b in weaponDoc.blocks("Weapon")) {
+                        val name = b.name?.trim()?.lowercase() ?: continue
+                        val scan = FxReferences.scan(b, fxListDb)
+                        weaponFire[name] = scan.filter { it.first.contains("FIRE", ignoreCase = true) }.map { it.second }
+                        weaponDetonation[name] =
+                            scan.filter { it.first.contains("DETONATION", ignoreCase = true) }.map { it.second }
+                    }
+                }
+                // Template chains: DeathFX + DamageFX from the Object blocks.
+                val death = HashMap<String, List<String>>()
+                val damage = HashMap<String, List<String>>()
+                for (doc in objectDocs) {
+                    for (b in doc.blocks("Object")) {
+                        val name = b.name?.trim()?.split(Regex("\\s+"))?.firstOrNull()?.lowercase() ?: continue
+                        val scan = FxReferences.scan(b, fxListDb)
+                        val d = scan.filter { it.first.contains("DEATH", ignoreCase = true) }.map { it.second }
+                        val g = scan.filter { it.first.contains("DAMAGE", ignoreCase = true) }.map { it.second }
+                        if (d.isNotEmpty()) death[name] = d
+                        if (g.isNotEmpty()) damage[name] = g
+                    }
+                }
+                val states = TemplateConditionStates.fromDocuments(objectDocs)
+                log(
+                    "FX data: ${particleDb.names.size} particle systems, " +
+                        "${weaponFire.size} weapon chains, ${death.size} death chains, " +
+                        "${states.templateCount} condition-state templates"
+                )
+                FxAssets(particleDb, fxListDb, weaponFire, weaponDetonation, death, damage, states)
+            }
+        } catch (e: Exception) {
+            log("FX data: UNAVAILABLE (${e.message}) — match plays without particle FX")
+            null
+        }
+        fxAssetsCache = built
+        fxAssetsCacheKey = fingerprint
+        return built
     }
 
     /**
@@ -964,6 +1123,18 @@ object EngineLoader {
             val loadedTemplates = templates(templateFingerprint, inizhArc, patchArc, cacheDir, log)
             val db = loadedTemplates.db
             val models = loadedTemplates.models
+            // Parity integration: FX data + the original ControlBar's
+            // assets ride the same fingerprint-retained load; either
+            // may be absent (degraded), never fatal to the match.
+            val fx = fxAssets(templateFingerprint, inizhArc, log)
+            val controlBarAssets = try {
+                timed(log, "load ControlBar assets") {
+                    ControlBarAssets.build(source, inizhArc, db, log)
+                }
+            } catch (e: Exception) {
+                log("ControlBar: UNAVAILABLE (${e.message}) — match plays without the original bar")
+                null
+            }
             if (patchArc != null) {
                 log(
                     "Community Patch: active — ${loadedTemplates.patchTotalIniEntries} INI entries " +
@@ -1073,7 +1244,9 @@ object EngineLoader {
                     w3dArchives = w3dList,
                     libraries = libraries,
                     matchTitle = matchTitle,
-                    matchDetail = matchDetail
+                    matchDetail = matchDetail,
+                    fxAssets = fx,
+                    controlBar = controlBarAssets
                 )
                 log(readyLine)
             } catch (e: OutOfMemoryError) {
