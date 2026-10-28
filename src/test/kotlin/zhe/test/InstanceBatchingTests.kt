@@ -82,7 +82,7 @@ fun testInstanceBatching() {
     Check.eq("inst.packed.sameSize", packedA.size, packedMoved.size)
     Check.isTrue("inst.packed.differs", !packedA.contentEquals(packedMoved))
 
-    // ---- packing layout: 19 floats/instance, matrix column-major, tint at offset 16
+    // ---- packing layout: 20 floats/instance, matrix column-major, tint at offset 16, tread at 19
     val single = InstanceBatchPlanner.plan(listOf(UnitPose("TankA", Vec3(5f, 6f, 7f), 0f, tint = 0x3D6DB5)))
     val packed = InstanceBatchPlanner.packInstances(single[0])
     Check.eq("inst.packed.size", InstanceBatchPlanner.INSTANCE_FLOATS, packed.size)
@@ -94,7 +94,7 @@ fun testInstanceBatching() {
     near("inst.packed.tintR", 0x3D / 255f, packed[InstanceBatchPlanner.TINT_OFFSET])
     near("inst.packed.tintG", 0x6D / 255f, packed[InstanceBatchPlanner.TINT_OFFSET + 1])
     near("inst.packed.tintB", 0xB5 / 255f, packed[InstanceBatchPlanner.TINT_OFFSET + 2])
-    Check.eq("inst.instanceBytes", 76, InstanceBatchPlanner.INSTANCE_BYTES)
+    Check.eq("inst.instanceBytes", 80, InstanceBatchPlanner.INSTANCE_BYTES)
 
     // ---- empty input
     Check.isTrue("inst.empty.plan", InstanceBatchPlanner.plan(emptyList()).isEmpty())

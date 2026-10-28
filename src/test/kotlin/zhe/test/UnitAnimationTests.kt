@@ -227,16 +227,20 @@ private fun testClipClassification() {
         UnitRig.classifyClip(tank, animOf("TANK", 8, listOf(slide)))
     )
 
-    // An UNTRIGGERED clip's pivots are NOT articulation (the clip
-    // never poses): the barrel meshes stay in the TURRETEL part
-    // instead of splitting into an identity-delta barrel part, while
-    // the turret joints still articulate. (On real data this is the
-    // Nuke Cannon: 27 parts without the rule, 3 with it.)
+    // Slice 16 excluded an UNTRIGGERED clip's pivots from
+    // articulation because nothing posed them. Slice 28 supersedes
+    // that: OneShotClipPlayer poses them on their trigger event, so
+    // the barrel splits into its own part (meshes hanging under the
+    // clip pivot follow it), the rig exposes the clip as
+    // oneShotClip, and until a trigger fires its deltas are the
+    // identity (frame 0 = bind), so the static partition cost is
+    // one extra part, not wrong geometry.
     val deployRig = UnitRig.build(tank, deploy)
     Check.eq("clip16.untriggered.kind", ClipKind.UNTRIGGERED, deployRig.clipKind)
+    Check.isTrue("clip16.untriggered.oneShotClip", deployRig.oneShotClip === deploy)
     Check.eq(
         "clip16.untriggered.parts",
-        mapOf(2 to setOf("TANK.TURRETMESH"), 3 to setOf("TANK.GUN", "TANK.FLASH")),
+        mapOf(2 to setOf("TANK.TURRETMESH"), 4 to setOf("TANK.GUN", "TANK.FLASH")),
         deployRig.movingParts.associate { it.pivotIndex to it.meshNames }
     )
 }

@@ -127,6 +127,8 @@ fun runAllTests() {
     testAppDefaults()
     println("== FX: PARTICLES + FXLISTS + CONDITION STATES + WHEELS (stage 4 slice 27) ==")
     testFx()
+    println("== FX2: TREADS + ONE-SHOTS + SKINNING + FX PRIMITIVES (stage 4 slice 28) ==")
+    testFx2()
     if (!Check.summary()) exitProcess(1)
 }
 

@@ -54,6 +54,15 @@ import kotlin.math.atan2
  * human has raised one. With both kits null the session is exactly
  * the pre-built slice-12/17 match, bit for bit.
  *
+ * Slice 28 completes the traditional control set on this API:
+ * guard orders ([orderGuard]), structure selling ([sellStructure]),
+ * production/research queue cancellation ([cancelQueueItem]) and
+ * science purchase ([purchaseScience]) — all kernel operations
+ * with data-derived numbers (Science.ini costs, GameData
+ * SellPercentage, per-template RefundValue), none of them reached
+ * by any pre-slice-28 scripted path, so the standing digests are
+ * untouched.
+ *
  * The AI side is driven by a [SkirmishAi] registered for that player
  * only. The human side gets ONE assist, the join half of the AI's
  * economy step: a human hauler standing idle (freshly produced, or
@@ -265,7 +274,16 @@ class GameSession(
         /** Slice 17: the player is short on power AND this session runs power effects. */
         val lowPower: Boolean = false,
         /** Slice 20: the player's researched PLAYER-scope upgrade names (data case). */
-        val researchedUpgrades: Set<String> = emptySet()
+        val researchedUpgrades: Set<String> = emptySet(),
+        /** Slice 28: the player's unspent science points (PURCHASE_SCIENCE currency). */
+        val sciencePoints: Int = 0,
+        /**
+         * Slice 28: the player's owned science names (data case),
+         * purchased or granted — the faction's intrinsic science is
+         * owned by construction and is NOT listed here (see
+         * [zhe.sim.Simulation.scienceOwned]).
+         */
+        val sciences: Set<String> = emptySet()
     )
 
     /** One queued production item at a factory (head of queue first). */
@@ -324,7 +342,9 @@ class GameSession(
             db.allowedHeightVariationForBuildingMilli,
             db.buildSpeedMilli,
             db.supplyBuildBorderMilli
-        )
+        ),
+        scienceCatalog = db.sciences,
+        sellPercentageTenThousandths = db.sellPercentageTenThousandths
     )
 
     /** The resolved construction palettes (builder template name, lowercase → structure templates). */
@@ -605,6 +625,36 @@ class GameSession(
         return orderAttackMove(entityIds, target.xMilli, target.yMilli)
     }
 
+    /**
+     * Guard order to a point (slice 28): each unit guards its
+     * formation-offset anchor — it engages enemies that enter the
+     * guarded area (radius = the unit's own VisionRange, the
+     * kernel rule of [zhe.sim.Order.GuardTo]), chases them when
+     * [pursue] holds, and returns to its anchor when the area is
+     * clear. [flyingOnly] restricts engagement to aircraft.
+     * Ordering a hauler pulls it out of the supply loop and
+     * re-tasking a builder releases its site, exactly as for a
+     * move order. Returns how many units accepted the order.
+     */
+    fun orderGuard(
+        entityIds: Collection<Int>,
+        xMilli: Long,
+        yMilli: Long,
+        pursue: Boolean = true,
+        flyingOnly: Boolean = false
+    ): Int {
+        val units = orderableMobiles(entityIds)
+        units.forEachIndexed { i, e ->
+            if (e.supplyPhase != null) sim.cancelSupplyHaul(e)
+            sim.detachBuilder(e) // slice 17: as in orderMove
+            val (dx, dy) = formationOffset(i)
+            e.order = Order.GuardTo(
+                xMilli + dx, yMilli + dy, pursue = pursue, flyingOnly = flyingOnly
+            )
+        }
+        return units.size
+    }
+
     /** Stop order: units halt; a hauling truck leaves the supply loop. Returns units ordered. */
     fun orderStop(entityIds: Collection<Int>): Int {
         val units = orderableMobiles(entityIds)
@@ -724,6 +774,33 @@ class GameSession(
         return sim.enqueueFactoryProduction(human, f, template)
     }
 
+    /**
+     * Sell the human structure [structureId] (slice 28): returns
+     * the refund (the kernel's sell rule — RefundValue when the
+     * template declares one, else SellPercentage of BuildCost),
+     * or -1 when refused (not the human's, not a structure, dead,
+     * or still under construction — a site is cancelled, not sold).
+     */
+    fun sellStructure(structureId: Int): Int {
+        val s = sim.entity(structureId) ?: return -1
+        if (!s.isStatic || s.ownerId != human.id) return -1
+        return sim.sellStructure(human, s)
+    }
+
+    /**
+     * Cancel the queued item at [queueIndex] (0 = head) of the
+     * human factory [factoryId] (slice 28): returns the refund
+     * (full cost for an item that never started; the remaining
+     * tick fraction for the head — see
+     * [zhe.sim.Simulation.cancelFactoryQueueItem]), or -1 when
+     * refused. Unit and research items share this one path.
+     */
+    fun cancelQueueItem(factoryId: Int, queueIndex: Int): Int {
+        val f = sim.entity(factoryId) ?: return -1
+        if (!f.isStatic || f.ownerId != human.id) return -1
+        return sim.cancelFactoryQueueItem(human, f, queueIndex)
+    }
+
     /** The human factory's queue, head first (empty when [factoryId] is not a human factory). */
     fun factoryQueue(factoryId: Int): List<QueueEntryView> {
         val f = sim.entity(factoryId) ?: return emptyList()
@@ -792,6 +869,46 @@ class GameSession(
         return sim.enqueueResearch(human, f, upgradeName)
     }
 
+    // ------------------------------------------------------------ slice 28: sciences
+
+    /**
+     * Buy science [scienceName] for the human with science points
+     * (PURCHASE_SCIENCE): returns null on success or the refusal
+     * reason. The checks mirror [zhe.sim.Simulation.purchaseScience]
+     * in its own order, so the reason names the actual blocker;
+     * the kernel remains the authority (it re-validates).
+     */
+    fun purchaseScience(scienceName: String): String? {
+        val stats = db.sciences[scienceName.lowercase()] ?: return "unknown science $scienceName"
+        if (stats.purchasePointCost <= 0) return "${stats.name} is not purchasable (it is granted, not bought)"
+        if (!stats.grantable) return "${stats.name} cannot be purchased"
+        if (sim.scienceOwned(human, stats.name)) return "${stats.name} is already owned"
+        val missing = stats.prerequisites.firstOrNull { !sim.scienceOwned(human, it) }
+        if (missing != null) return "requires $missing first"
+        if (human.sciencePoints < stats.purchasePointCost) {
+            return "needs ${stats.purchasePointCost} science points (you have ${human.sciencePoints})"
+        }
+        return if (sim.purchaseScience(human, stats.name)) null else "purchase refused"
+    }
+
+    /**
+     * Award science points to the human — the session-level
+     * counterpart of a rank-up (the kernel models no experience
+     * progression, so points enter a match only through here or a
+     * scenario grant; see [zhe.sim.SimPlayer.sciencePoints]).
+     */
+    fun grantSciencePoints(points: Int) = sim.grantSciencePoints(human, points)
+
+    /** Grant a science to the human without purchase (the rank/intrinsic award path). */
+    fun grantScience(scienceName: String): Boolean = sim.grantScience(human, scienceName)
+
+    /** The superweapon power name [structureId]'s template carries, or null (not the human's / not a superweapon). */
+    fun superweaponPowerName(structureId: Int): String? {
+        val s = sim.entity(structureId) ?: return null
+        if (!s.isStatic || s.ownerId != human.id) return null
+        return s.template.superweapon?.powerName
+    }
+
     /** Set the rally point for units produced by the human factory [factoryId]. */
     fun setRallyPoint(factoryId: Int, xMilli: Long, yMilli: Long): Boolean {
         val f = sim.entity(factoryId) ?: return false
@@ -816,6 +933,11 @@ class GameSession(
             lowPower = powerEnabled && power.lowPower,
             researchedUpgrades = db.research.upgrades.values
                 .filter { it.name.lowercase() in p.researchedUpgrades }
+                .map { it.name }
+                .toSet(),
+            sciencePoints = p.sciencePoints,
+            sciences = db.sciences.values
+                .filter { it.name.lowercase() in p.sciences }
                 .map { it.name }
                 .toSet()
         )

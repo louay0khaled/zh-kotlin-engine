@@ -797,8 +797,50 @@ class ModelRenderData(
     val missingTextures: List<String>,
     val excludedFxMeshes: List<String>,
     val boundsMin: Vec3,
-    val boundsMax: Vec3
+    val boundsMax: Vec3,
+    /** Slice 28: triangles flagged as tread-belt surface (see [TreadTracks]); 0 for pre-28 callers' models without tread textures. */
+    val treadTriCount: Int = 0
 )
+
+/**
+ * Slice 28: tread (track-belt) triangle identity, preserved through
+ * geometry building so the GL layer can scroll ONLY the belt.
+ *
+ * The rule is per-TRIANGLE and texture-based, measured over the
+ * merged corpus (out/fx2-census-slice28.md): a triangle is a tread
+ * triangle exactly when its authored per-face texture (the mesh's
+ * TEXTURE_IDS assignment, already decoded by the extractor) is a
+ * DEDICATED tread texture — a basename containing "TREAD"
+ * (NVTREADS.TGA on 125 mesh instances, UVTREADS.TGA, CINE_TANKTREADS
+ * .TGA). On those meshes the whole surface samples the tread strip
+ * (V inside [0, 0.91], U wrapping up to 5.7 repeats on the Scorpion),
+ * so a U offset scrolls the belt and nothing else.
+ *
+ * The two signals the census REJECTED:
+ *  - mesh NAME: TRACK01..09 (52 models) are Tomahawk-Storm parts
+ *    sampling a parts atlas, and TREADS01..04 (the Crusader family)
+ *    sample the WHOLE vehicle atlas — their triangles' UV centroids
+ *    cover the full 4x4 atlas grid, so no per-triangle signal
+ *    separates belt from hull assembly; scrolling them would smear
+ *    the hull. They get no tread triangles under this rule (a
+ *    documented exclusion, not an oversight).
+ *  - pivot NAME: 287 models carry a TRACK/TREAD-ish pivot (mostly
+ *    unrelated bones), far beyond the tracked-vehicle set.
+ */
+object TreadTracks {
+
+    /** True when [textureName]'s basename marks a dedicated tread texture. */
+    fun isTreadTexture(textureName: String): Boolean =
+        textureName.substringAfterLast('\\').substringAfterLast('/')
+            .uppercase().contains("TREAD")
+
+    /** True when triangle [t] of [mesh] is assigned a dedicated tread texture. */
+    fun isTreadTriangle(mesh: W3dMeshGeometry, t: Int): Boolean {
+        val idx = mesh.textureIndexForTriangle(t)
+        if (idx < 0 || idx >= mesh.textureNames.size) return false
+        return isTreadTexture(mesh.textureNames[idx])
+    }
+}
 
 /** Deterministic flat fallback per mesh (same muted hash slice 6 used). */
 private fun sceneFlatColor(name: String): Int {
@@ -842,7 +884,8 @@ fun buildModelRenderData(
     model: W3dModel,
     libraries: List<TextureLibrary>,
     treeTextureName: String?,
-    onlyMeshes: Set<String>? = null
+    onlyMeshes: Set<String>? = null,
+    placedOverride: List<PlacedMesh>? = null
 ): ModelRenderData {
     val overrideTex = treeTextureName?.let { name ->
         libraries.firstNotNullOfOrNull { it.resolve(name) }
@@ -856,11 +899,12 @@ fun buildModelRenderData(
     val loadBearingHouse = mutableListOf<String>()
     val excluded = fxExcludedMeshes(model)
     val out = ArrayList<RenderTri>()
+    var treadTris = 0
     var min = Vec3(Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE)
     var max = Vec3(-Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE)
     var completeMeshes = 0
 
-    for (placed in model.placedMeshes()) {
+    for (placed in placedOverride ?: model.placedMeshes()) {
         val mesh = placed.geometry
         if (onlyMeshes != null && mesh.fullName !in onlyMeshes) continue
         if (mesh.fullName in excluded) continue
@@ -913,9 +957,11 @@ fun buildModelRenderData(
             val uvArr = if (uv != null) floatArrayOf(
                 uv[i0 * 2], uv[i0 * 2 + 1], uv[i1 * 2], uv[i1 * 2 + 1], uv[i2 * 2], uv[i2 * 2 + 1]
             ) else null
+            val isTread = overrideTex == null && TreadTracks.isTreadTriangle(mesh, t)
+            if (isTread) treadTris++
             out += RenderTri(
                 p(i0), p(i1), p(i2), n(i0), n(i1), n(i2), uvArr, tex, sceneFlatColor(mesh.fullName),
-                meshTint, mesh.blendForTriangle(t)
+                meshTint, mesh.blendForTriangle(t), isTread
             )
             if (tex != null) textured++ else flat++
         }
@@ -937,7 +983,8 @@ fun buildModelRenderData(
         missingTextures = missing,
         excludedFxMeshes = excluded.sorted(),
         boundsMin = min,
-        boundsMax = max
+        boundsMax = max,
+        treadTriCount = treadTris
     )
 }
 
@@ -947,7 +994,7 @@ fun transformTris(tris: List<RenderTri>, m: Mat4): List<RenderTri> =
         RenderTri(
             m.transformPoint(t.p0), m.transformPoint(t.p1), m.transformPoint(t.p2),
             m.transformDirection(t.n0), m.transformDirection(t.n1), m.transformDirection(t.n2),
-            t.uv, t.texture, t.flatColor, t.tint, t.blend
+            t.uv, t.texture, t.flatColor, t.tint, t.blend, t.tread
         )
     }
 

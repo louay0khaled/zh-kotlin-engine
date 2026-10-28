@@ -205,6 +205,14 @@ class AudioDirector(
             is SimEvent.SuperweaponLaunched -> unmappedEvents++
             is SimEvent.ResearchStarted -> unmappedEvents++
             is SimEvent.ResearchCompleted -> unmappedEvents++
+            // Slice 28 events: no cue for a sale, a queue
+            // cancellation, or a science purchase/grant is named
+            // anywhere in the loaded audio data this director
+            // resolves — counted unmapped, never substituted.
+            is SimEvent.Sold -> unmappedEvents++
+            is SimEvent.QueueCancelled -> unmappedEvents++
+            is SimEvent.SciencePurchased -> unmappedEvents++
+            is SimEvent.ScienceGranted -> unmappedEvents++
         }
     }
 

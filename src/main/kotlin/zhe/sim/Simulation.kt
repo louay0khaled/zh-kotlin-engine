@@ -99,6 +99,17 @@ private const val CHASE_DROP_BASE_TICKS = 90
 private const val CHASE_FAIL_BASE_TICKS = 45
 
 /**
+ * Sim parameter (slice 28, not a template stat): how close to its
+ * guard anchor a guarding unit counts as "back on post" — it
+ * returns toward the anchor until it stands within its own body
+ * radius plus this margin (5 units, the slice-17 builder reach),
+ * then holds. The engagement radius itself is NOT a sim
+ * parameter: it is the unit's own VisionRange from the data (see
+ * [Order.GuardTo]).
+ */
+private const val GUARD_RETURN_MARGIN_MILLI = 5_000L
+
+/**
  * Stage-3 simulation kernel: a fixed-step, fully deterministic world of
  * entities built from the real INI templates.
  *
@@ -293,6 +304,50 @@ sealed interface SimEvent {
         override fun serialize() =
             "CONSTRUCTION_CANCELLED t=$tick site=$siteId player=$playerId template=$templateName refund=$refund"
     }
+
+    /**
+     * A completed structure was sold by its owner (slice 28): the
+     * refund is the template's RefundValue when it declares one,
+     * else SellPercentage of its BuildCost — see
+     * [Simulation.sellStructure].
+     */
+    data class Sold(
+        val tick: Int, val entityId: Int, val playerId: Int, val templateName: String, val refund: Int
+    ) : SimEvent {
+        override fun serialize() =
+            "SOLD t=$tick entity=$entityId player=$playerId template=$templateName refund=$refund"
+    }
+
+    /**
+     * One queued production/research item was cancelled by its
+     * owner (slice 28): the refund follows the queue-cancel rule
+     * of [Simulation.cancelFactoryQueueItem] (full for an item
+     * that never started; the remaining tick fraction for the
+     * head item).
+     */
+    data class QueueCancelled(
+        val tick: Int, val factoryId: Int, val playerId: Int,
+        val itemName: String, val refund: Int, val isResearch: Boolean
+    ) : SimEvent {
+        override fun serialize() =
+            "QUEUE_CANCELLED t=$tick factory=$factoryId player=$playerId item=$itemName refund=$refund research=$isResearch"
+    }
+
+    /** A science was bought with science points (slice 28): points already deducted. */
+    data class SciencePurchased(
+        val tick: Int, val playerId: Int, val scienceName: String, val cost: Int
+    ) : SimEvent {
+        override fun serialize() =
+            "SCIENCE_PURCHASED t=$tick player=$playerId science=$scienceName cost=$cost"
+    }
+
+    /** A science was granted without purchase (slice 28): the rank/intrinsic award path. */
+    data class ScienceGranted(
+        val tick: Int, val playerId: Int, val scienceName: String
+    ) : SimEvent {
+        override fun serialize() =
+            "SCIENCE_GRANTED t=$tick player=$playerId science=$scienceName"
+    }
 }
 
 /** Supply-haul phases for a truck (slice 3): source -> load -> center -> unload, repeating. */
@@ -305,6 +360,33 @@ sealed interface Order {
 
     /** Move toward the point, stopping to engage enemies in weapon range and chasing enemies seen within vision range. */
     data class AttackMoveTo(val xMilli: Long, val yMilli: Long) : Order
+
+    /**
+     * Slice 28: the GUARD order of the original control bar (the
+     * Command_Guard button's own fields: `Options = OK_FOR_MULTI_SELECT
+     * NEED_TARGET_POS` — a ground point, not an object; the button
+     * block's own comment notes a NEED_TARGET_OBJECT variant is
+     * "legal (thought currently not desired)", so the retail data
+     * ships the point form and that is the form modeled here).
+     * The unit holds the anchor point (xMilli, yMilli): it engages
+     * the nearest damageable enemy standing within
+     * [radiusMilli] of the ANCHOR (0 = the unit's own VisionRange
+     * from its template) that it can itself see (within its
+     * VisionRange), chasing it while [pursue] holds, and returns
+     * to the anchor when the area is clear. With [pursue] false
+     * (GUARD_WITHOUT_PURSUIT) it never leaves the anchor — it only
+     * fires at what enters its weapon range. With [flyingOnly]
+     * (GUARD_FLYING_UNITS_ONLY) only AIRCRAFT-kindOf enemies count.
+     * The order never completes on its own: Stop / a new order
+     * replaces it, exactly like the retail guard stance.
+     */
+    data class GuardTo(
+        val xMilli: Long,
+        val yMilli: Long,
+        val radiusMilli: Long = 0L,
+        val pursue: Boolean = true,
+        val flyingOnly: Boolean = false
+    ) : Order
 }
 
 /** A simulation player: cash, a production queue, and the spawn anchor (its start position). */
@@ -329,6 +411,29 @@ class SimPlayer(
     val researchedUpgrades = LinkedHashSet<String>()
 
     /**
+     * Slice 28: this player's science points — the currency
+     * PURCHASE_SCIENCE spends (Science.ini
+     * `SciencePurchasePointCost`). Earned in retail by ranking up;
+     * the kernel models no experience/rank progression, so points
+     * enter only through [Simulation.grantSciencePoints] (a
+     * scenario/session grant, mirroring the rank-up award). Always
+     * 0 in every pre-slice-28 scenario.
+     */
+    var sciencePoints: Int = 0
+        internal set
+
+    /**
+     * Slice 28: this player's owned science names (lowercase) —
+     * purchased through [Simulation.purchaseScience] or granted
+     * through [Simulation.grantScience]. The faction's intrinsic
+     * science (SCIENCE_AMERICA for an America player, …) is NOT
+     * stored here: [Simulation.scienceOwned] treats it as owned by
+     * construction, from [faction]. Empty in every pre-slice-28
+     * scenario.
+     */
+    val sciences = LinkedHashSet<String>()
+
+    /**
      * One queued item: either a unit production ([template] set) or
      * an upgrade research ([upgrade] + [researchScope] set) — never
      * both (slice 20; the factory queue mechanism is shared).
@@ -337,7 +442,15 @@ class SimPlayer(
         val template: ObjectTemplate?,
         val upgrade: UpgradeStats?,
         val researchScope: ResearchScope?,
-        var remainingTicks: Int
+        var remainingTicks: Int,
+        /**
+         * Slice 28: the item's full build time in SIM ticks (the
+         * value [remainingTicks] started from). The queue-cancel
+         * refund is computed from the remaining/total fraction —
+         * the same tick-fraction rule construction cancellation
+         * has used since slice 17.
+         */
+        val totalTicks: Int = remainingTicks
     ) {
         constructor(template: ObjectTemplate, remainingTicks: Int) :
             this(template, null, null, remainingTicks)
@@ -632,7 +745,19 @@ class Simulation(
      * resolving the research graph's effective command-set contents
      * (pass [TemplateDb.objects]). Empty = research resolution off.
      */
-    val templateIndex: Map<String, ObjectTemplate> = emptyMap()
+    val templateIndex: Map<String, ObjectTemplate> = emptyMap(),
+    /**
+     * Slice 28: the Science.ini catalog (pass [TemplateDb.sciences]).
+     * Empty (the default) disables science purchase entirely —
+     * every pre-slice-28 scenario is bit-identical.
+     */
+    val scienceCatalog: Map<String, ScienceStats> = emptyMap(),
+    /**
+     * Slice 28: GameData `SellPercentage` in ten-thousandths (pass
+     * [TemplateDb.sellPercentageTenThousandths]). The default is
+     * the measured retail value (50%).
+     */
+    val sellPercentageTenThousandths: Int = 5_000
 ) {
     init {
         require(ticksPerSecond > 0) { "ticksPerSecond must be positive, got $ticksPerSecond" }
@@ -956,6 +1081,71 @@ class Simulation(
             SimPlayer.ProductionItem(stats, option.scope, durationTicks(stats.buildTimeTicks))
         )
         _events += SimEvent.ResearchStarted(tick, factory.id, player.id, stats.name, stats.buildCost)
+        return true
+    }
+
+    // ------------------------------------------------------------ slice 28: sciences
+
+    /**
+     * True when [player] owns science [name]: purchased/granted
+     * (in [SimPlayer.sciences]) or INTRINSIC — Science.ini's own
+     * "INTRINSIC (Base-Level) Sciences" are the faction sciences
+     * (SCIENCE_AMERICA / SCIENCE_CHINA / SCIENCE_GLA), owned by
+     * construction by a player of that faction and never stored.
+     */
+    fun scienceOwned(player: SimPlayer, name: String): Boolean {
+        if (name.lowercase() in player.sciences) return true
+        val faction = player.faction ?: return false
+        return name.equals("SCIENCE_" + faction, ignoreCase = true)
+    }
+
+    /** Award [points] science points to [player] (the rank-up award path; non-positive awards are ignored). */
+    fun grantSciencePoints(player: SimPlayer, points: Int) {
+        if (points > 0) player.sciencePoints += points
+    }
+
+    /**
+     * Grant science [name] to [player] without purchase — the
+     * award path for the intrinsic/rank sciences the data marks
+     * not-purchasable (cost 0, IsGrantable = No), which in retail
+     * arrive with the player's rank. Returns false for a science
+     * the catalog does not carry. Granting an already-owned
+     * science is a no-op that still returns true (no duplicate
+     * event).
+     */
+    fun grantScience(player: SimPlayer, name: String): Boolean {
+        val stats = scienceCatalog[name.lowercase()] ?: return false
+        if (scienceOwned(player, stats.name)) return true
+        player.sciences += stats.name.lowercase()
+        _events += SimEvent.ScienceGranted(tick, player.id, stats.name)
+        return true
+    }
+
+    /**
+     * Buy science [name] for [player] with science points
+     * (slice 28, PURCHASE_SCIENCE): the Science.ini rules, all of
+     * them the file's own —
+     *  - the science must exist in the catalog;
+     *  - `SciencePurchasePointCost` must be > 0 (the file's own
+     *    comment: 0 means "not purchasable", NOT "free");
+     *  - `IsGrantable` must be Yes;
+     *  - it must not already be owned (intrinsic counts);
+     *  - every `PrerequisiteSciences` entry must be owned;
+     *  - the player must hold at least the cost in points.
+     * On success the cost is deducted and the science recorded.
+     * Effects of owning a science are the caller's layer (the
+     * kernel models no General's-power payloads — see the slice
+     * notes); the purchase state itself is real and complete.
+     */
+    fun purchaseScience(player: SimPlayer, name: String): Boolean {
+        val stats = scienceCatalog[name.lowercase()] ?: return false
+        if (stats.purchasePointCost <= 0 || !stats.grantable) return false
+        if (scienceOwned(player, stats.name)) return false
+        if (stats.prerequisites.any { !scienceOwned(player, it) }) return false
+        if (player.sciencePoints < stats.purchasePointCost) return false
+        player.sciencePoints -= stats.purchasePointCost
+        player.sciences += stats.name.lowercase()
+        _events += SimEvent.SciencePurchased(tick, player.id, stats.name, stats.purchasePointCost)
         return true
     }
 
@@ -1330,6 +1520,101 @@ class Simulation(
         unblockStructureFootprint(site)
         _events += SimEvent.ConstructionCancelled(tick, site.id, player.id, site.template.name, refund)
         return true
+    }
+
+    /**
+     * Sell the COMPLETED structure [structure] for [player]
+     * (slice 28, the control bar's SELL button): the structure is
+     * removed and the player is refunded its sell value — the
+     * template's `RefundValue` when it declares a non-zero one
+     * (Default_Object.ini's own field comment: "Sell value (0 =
+     * use default)"), else [sellPercentageTenThousandths] of its
+     * BuildCost (GameData.ini `SellPercentage` = 50%, "You get
+     * this percentage back of the cost to build"), integer-truncated.
+     *
+     * Removal unwinds everything the structure fed, through the
+     * same state the destruction path maintains: its footprint
+     * unblocks, its factory queue is dropped (queued items are
+     * lost WITHOUT refund — the slice-4 destruction rule; a sale
+     * is a deliberate removal, not a queue cancellation), builders
+     * repairing it are released, and haulers depositing at it
+     * leave the supply loop. Power is accounted live from alive
+     * structures ([powerState]), so a sold plant/defense stops
+     * producing/consuming the moment it is gone. An
+     * under-construction site refuses: cancelling a site is
+     * [cancelConstruction]'s separate, already-modeled path.
+     *
+     * Returns the refund, or -1 when the sale is refused (not the
+     * player's, not a structure, dead, or under construction).
+     */
+    fun sellStructure(player: SimPlayer, structure: Entity): Int {
+        if (!structure.alive || !structure.isStatic || structure.ownerId != player.id ||
+            structure.underConstruction
+        ) {
+            return -1
+        }
+        val template = structure.template
+        val refund = if (template.refundValue > 0) {
+            template.refundValue
+        } else {
+            (template.buildCost.toLong() * sellPercentageTenThousandths / 10_000L).toInt()
+        }
+        player.cash += refund
+        structure.factoryQueue.clear()
+        for (e in _entities) {
+            if (!e.alive) continue
+            if (e.repairTargetId == structure.id) {
+                e.repairTargetId = -1
+                e.repairAccum = 0
+                if (e.order is Order.MoveTo) e.order = Order.Idle
+            }
+            if (e.supplyCenterId == structure.id && e.supplyPhase != null) cancelSupplyHaul(e)
+        }
+        structure.alive = false
+        unblockStructureFootprint(structure)
+        _events += SimEvent.Sold(tick, structure.id, player.id, template.name, refund)
+        return refund
+    }
+
+    /**
+     * Cancel the queued item at [index] (0 = the head) of
+     * [factory]'s production queue for [player] (slice 28, the
+     * CANCEL_UNIT_BUILD / CANCEL_UPGRADE buttons — one mechanism
+     * for unit and research items alike, as the queue itself is
+     * shared since slice 20).
+     *
+     * Refund rule — the kernel's standing tick-fraction principle,
+     * the one construction cancellation has applied since slice
+     * 17 (refund = cost x un-built fraction): an item that never
+     * started (index > 0 — only the head ever counts down) refunds
+     * its FULL cost; the head refunds cost x remainingTicks /
+     * totalTicks, integer-truncated (the elapsed fraction is the
+     * work the factory already did). No INI field carries a
+     * separate production-cancel percentage — GameData's only
+     * refund constants are RefundPercent/SellPercentage, both
+     * documented in the data as the SELL rule — so the fraction
+     * rule is the measured-principle application, declared here,
+     * not a data quote.
+     *
+     * Returns the refund, or -1 when refused (not the player's
+     * live factory, or no item at [index]).
+     */
+    fun cancelFactoryQueueItem(player: SimPlayer, factory: Entity, index: Int): Int {
+        if (!factory.alive || !factory.isStatic || factory.ownerId != player.id) return -1
+        if (index < 0 || index >= factory.factoryQueue.size) return -1
+        val item = factory.factoryQueue[index]
+        val cost = item.template?.buildCost ?: item.upgrade?.buildCost ?: 0
+        val refund = if (index == 0 && item.totalTicks > 0) {
+            (cost.toLong() * item.remainingTicks / item.totalTicks).toInt()
+        } else {
+            cost
+        }
+        factory.factoryQueue.removeAt(index)
+        player.cash += refund
+        _events += SimEvent.QueueCancelled(
+            tick, factory.id, player.id, item.displayName, refund, item.upgrade != null
+        )
+        return refund
     }
 
     /**
@@ -1733,6 +2018,7 @@ class Simulation(
             val speed = e.template.speedMilliPerSec
             if (e.combatant && speed > 0) {
                 when (val ord = e.order) {
+                    is Order.GuardTo -> advanceGuard(e, ord)
                     is Order.MoveTo -> {
                         // Move orders keep moving even with a target in range (fire on the move).
                         val arrived = if (passability != null) {
@@ -1949,6 +2235,74 @@ class Simulation(
             if (d2 <= range2 && d2 < bestD2) { bestD2 = d2; best = o }
         }
         return best
+    }
+
+    /**
+     * Slice 28: the enemy a guarding unit engages this tick — the
+     * nearest damageable enemy (the [canDamage] rule, as everywhere)
+     * that stands within the guard radius of the ORDER'S ANCHOR and
+     * within the guarder's own VisionRange, or null when the guarded
+     * area is clear. Ties break by lower id (iteration order +
+     * strict <), as in every kernel search. [Order.GuardTo.flyingOnly]
+     * restricts the set to AIRCRAFT-kindOf enemies.
+     */
+    private fun guardFoe(e: Entity, ord: Order.GuardTo, radiusMilli: Long): Entity? {
+        var best: Entity? = null
+        var bestD2 = Long.MAX_VALUE
+        val vision = e.template.visionRangeMilli
+        val vision2 = vision * vision
+        val radius2 = radiusMilli * radiusMilli
+        for (o in _entities) {
+            if (!o.targetable || o.ownerId == e.ownerId || o.id == e.id) continue
+            if (ord.flyingOnly && "AIRCRAFT" !in o.template.kindOf) continue
+            if (!canDamage(e, o)) continue
+            val adx = o.xMilli - ord.xMilli
+            val ady = o.yMilli - ord.yMilli
+            if (adx * adx + ady * ady > radius2) continue
+            val dx = o.xMilli - e.xMilli
+            val dy = o.yMilli - e.yMilli
+            val d2 = dx * dx + dy * dy
+            if (d2 > vision2 || d2 >= bestD2) continue
+            bestD2 = d2
+            best = o
+        }
+        return best
+    }
+
+    /**
+     * Slice 28: one tick of [Order.GuardTo] movement. Engaged (a
+     * [guardFoe] exists): a pursuing guarder closes to weapon
+     * range — firing itself is the loop's normal in-range path —
+     * while a no-pursuit guarder holds its ground entirely. Clear:
+     * the guarder walks back to its anchor and holds within its
+     * body radius + [GUARD_RETURN_MARGIN_MILLI]. The order is
+     * never completed or cleared here; guarding is a stance.
+     */
+    private fun advanceGuard(e: Entity, ord: Order.GuardTo) {
+        val radius = if (ord.radiusMilli > 0) ord.radiusMilli else e.template.visionRangeMilli
+        val foe = guardFoe(e, ord, radius)
+        if (foe != null) {
+            if (ord.pursue) {
+                val weaponRange = e.template.weapon?.attackRangeMilli ?: 0L
+                if (distMilli(e.xMilli, e.yMilli, foe.xMilli, foe.yMilli) > weaponRange) {
+                    if (passability != null) {
+                        followPath(e, foe.xMilli, foe.yMilli, destinationGoal = false)
+                    } else {
+                        moveToward(e, foe.xMilli, foe.yMilli)
+                    }
+                }
+            }
+            return
+        }
+        if (distMilli(e.xMilli, e.yMilli, ord.xMilli, ord.yMilli) >
+            e.radiusMilli + GUARD_RETURN_MARGIN_MILLI
+        ) {
+            if (passability != null) {
+                followPath(e, ord.xMilli, ord.yMilli, destinationGoal = true, arrivalRule = true)
+            } else {
+                moveToward(e, ord.xMilli, ord.yMilli)
+            }
+        }
     }
 
     /**
@@ -2510,6 +2864,12 @@ class Simulation(
             // scenarios keep their exact pre-slice-20 snapshot bytes.
             if (p.researchedUpgrades.isNotEmpty()) {
                 append(" upgrades=${p.researchedUpgrades.sorted().joinToString(",")}")
+            }
+            // Slice 28: same rule for sciences — appended only when
+            // the player holds points or sciences, so every
+            // pre-slice-28 scenario keeps its exact snapshot bytes.
+            if (p.sciences.isNotEmpty() || p.sciencePoints != 0) {
+                append(" sciences=${p.sciences.sorted().joinToString(",")} points=${p.sciencePoints}")
             }
             append("\n")
         }

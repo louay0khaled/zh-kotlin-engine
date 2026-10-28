@@ -83,8 +83,86 @@ enum class ClipKind {
     /** Seamless cycle on weapon-barrel pivots: phase advances only while the unit fired recently. */
     FIRE_SPIN,
 
-    /** One-shot sequence whose trigger is not modeled (deployment etc.): held at bind pose. */
+    /**
+     * One-shot sequence: plays ONCE from its trigger, then the pose
+     * returns to the ambient/state clip. Slice 16 held these at bind
+     * pose because their trigger was unmodeled; slice 28 wires the
+     * trigger through [OneShotClipPlayer] — the classification (a
+     * non-cycle clip) is unchanged, only the playback is new.
+     */
     UNTRIGGERED
+}
+
+/**
+ * Slice 28: event-driven one-shot clip playback. A one-shot is
+ * TRIGGERED at a presentation event (a weapon fired, a state entry,
+ * a death); it then plays once at the clip's own authored frame
+ * rate and, when its frames run out, control returns to whatever
+ * ambient/state clip the caller loops underneath. Triggering again
+ * while one plays RESTARTS it only when [restart] is set — a firing
+ * unit re-fires every few ticks and its muzzle/recoil clip should
+ * restart, while a deployment should not be interrupted by a
+ * second event of the same kind; the caller picks per trigger.
+ *
+ * Pure presentation state (seconds from the caller's frame clock);
+ * nothing here touches the sim.
+ */
+class OneShotClipPlayer {
+    /** The clip currently playing, or null when no one-shot is active. */
+    var activeClip: W3dAnimation? = null
+        private set
+
+    /** Playback direction: -1 for ONCE_BACKWARDS clips, +1 otherwise. */
+    private var direction = 1
+    private var startSec = 0.0
+
+    /** True while a one-shot is within its frame range at [nowSec]. */
+    fun isActive(nowSec: Double): Boolean {
+        val clip = activeClip ?: return false
+        val e = elapsedFrames(nowSec)
+        return e >= 0f && e < clip.numFrames
+    }
+
+    /** Start [clip] at [nowSec] (authored mode: ONCE / ONCE_BACKWARDS / anything else plays forward once). */
+    fun trigger(clip: W3dAnimation, animationMode: String?, nowSec: Double, restart: Boolean = true) {
+        if (activeClip != null && !restart && activeClip !== clip) return
+        activeClip = clip
+        direction = if (animationMode?.contains("BACKWARDS", ignoreCase = true) == true) -1 else 1
+        startSec = nowSec
+    }
+
+    /** Cancel the active one-shot (the unit died, the state was forced). */
+    fun clear() {
+        activeClip = null
+    }
+
+    private fun elapsedFrames(nowSec: Double): Float {
+        val clip = activeClip ?: return 0f
+        val rate = if (clip.frameRate > 0) clip.frameRate else 30
+        return ((nowSec - startSec) * rate).toFloat()
+    }
+
+    /**
+     * The frame to pose [activeClip] at [nowSec], or null when no
+     * one-shot is active or it has finished (the caller then poses
+     * its ambient/state clip). Sampling is NOT looped: the frame
+     * clamps inside the clip's range and the shot ends exactly at
+     * its last frame.
+     */
+    fun frameAt(nowSec: Double): Float? {
+        val clip = activeClip ?: return null
+        val elapsed = elapsedFrames(nowSec)
+        if (elapsed < 0f) return if (direction < 0) (clip.numFrames - 1).toFloat() else 0f
+        if (elapsed >= clip.numFrames) {
+            activeClip = null
+            return null
+        }
+        return if (direction < 0) {
+            (clip.numFrames - 1) - elapsed
+        } else {
+            elapsed
+        }
+    }
 }
 
 /** One draw partition of a rigged model: the meshes owned by one articulated pivot (or the body). */
@@ -124,6 +202,9 @@ class UnitRig(
 ) {
     /** The body part (meshes with no articulated ancestor), when the model has any. */
     val bodyPart: RigPart? get() = parts.firstOrNull { it.pivotIndex < 0 }
+
+    /** Slice 28: the rig's one-shot clip (an embedded non-cycle clip), or null when the clip loops or is absent. */
+    val oneShotClip: W3dAnimation? get() = if (clipKind == ClipKind.UNTRIGGERED) clip else null
 
     /** The articulated parts (each becomes its own instanced geometry). */
     val movingParts: List<RigPart> get() = parts.filter { it.pivotIndex >= 0 }
@@ -295,12 +376,16 @@ class UnitRig(
             val usableClip = clip?.takeIf { it.channels.isNotEmpty() }
             val clipKind = usableClip?.let { classifyClip(model, it) }
             val clipJoints: Set<Int> = usableClip?.channels?.map { it.pivot }?.toSet() ?: emptySet()
-            // An UNTRIGGERED clip never poses, so its pivots are not
-            // articulation: partitioning on them would split the
+            // An UNTRIGGERED (one-shot) clip's pivots DO articulate
+            // since slice 28 — the one-shot player poses them when
+            // the clip is triggered. Slice 16 excluded them because
+            // nothing ever posed them, which would have split the
             // model into dozens of identity-delta parts (the Nuke
-            // Cannon's deployment rig measures 25) for zero motion.
-            val clipArticulation: Set<Int> =
-                if (clipKind == ClipKind.UNTRIGGERED) emptySet() else clipJoints
+            // Cannon's deployment rig measures 25) for zero motion;
+            // the parts are static geometry either way and their
+            // deltas are identity until the shot fires, so the cost
+            // is the same partition the clip always implied.
+            val clipArticulation: Set<Int> = clipJoints
             val articulated: Set<Int> = yawSet + pitchJoints.toSet() + clipArticulation + wheelJoints.toSet()
 
             // Partition: each mesh belongs to its nearest articulated
@@ -470,10 +555,11 @@ object UnitPoseComposer {
         clipFrame: Float?,
         yawRad: Float,
         pitchRad: Float,
-        wheelAngleRad: Float = 0f
+        wheelAngleRad: Float = 0f,
+        clipLoop: Boolean = true
     ): List<W3dPivot> {
         val base = if (clipFrame != null && rig.clip != null) {
-            Animator.posedPivots(model, rig.clip, clipFrame, loop = true)
+            Animator.posedPivots(model, rig.clip, clipFrame, loop = clipLoop)
         } else {
             model.pivots
         }

@@ -40,6 +40,16 @@ import java.io.File
  * REALLYDAMAGED state aliased to RUBBLE) and pairs aliases to states
  * in order otherwise. This is an approximation, documented as such.
  */
+/** One authored `IdleAnimation` line: an animation reference plus its optional frame sub-range. */
+class IdleAnimationRef(
+    /** `SkeletonName.AnimName` as authored. */
+    val animationName: String,
+    /** First frame of the authored sub-range (`IdleAnimation = X.Y 0 35`), or null for the whole clip. */
+    val startFrame: Int?,
+    /** Last frame of the authored sub-range, or null. */
+    val endFrame: Int?
+)
+
 class ConditionStateRef(
     /** The condition set this state answers to; empty = the default state. */
     val conditions: Set<String>,
@@ -49,6 +59,12 @@ class ConditionStateRef(
     val animationName: String?,
     /** LOOP / ONCE / ... as authored, or null. */
     val animationMode: String?,
+    /**
+     * Slice 28: the state's IdleAnimation lines (the infantry idle
+     * cycles live here, NOT in Animation — the Ranger's default
+     * state declares three). Empty for states that declare none.
+     */
+    val idleAnimations: List<IdleAnimationRef> = emptyList(),
     /** (bone, particle system) pairs from the state's ParticleSysBone lines. */
     val particleSysBones: List<Pair<String, String>>,
     val showSubObjects: List<String>,
@@ -122,11 +138,24 @@ class TemplateConditionStates private constructor(
                 val parts = splitWs(raw)
                 if (parts.size >= 2) parts[0] to parts[1] else null
             }
+            val idles = block.fieldAll("IdleAnimation").mapNotNull { raw ->
+                val parts = splitWs(raw)
+                if (parts.isEmpty()) {
+                    null
+                } else {
+                    IdleAnimationRef(
+                        animationName = parts[0],
+                        startFrame = parts.getOrNull(1)?.toIntOrNull(),
+                        endFrame = parts.getOrNull(2)?.toIntOrNull()
+                    )
+                }
+            }
             return ConditionStateRef(
                 conditions = conditions,
                 modelName = model,
                 animationName = block.field("Animation")?.trim()?.takeIf { it.isNotEmpty() },
                 animationMode = block.field("AnimationMode")?.trim()?.takeIf { it.isNotEmpty() },
+                idleAnimations = idles,
                 particleSysBones = bones,
                 showSubObjects = block.fieldAll("ShowSubObject").flatMap { splitWs(it) },
                 hideSubObjects = block.fieldAll("HideSubObject").flatMap { splitWs(it) },
@@ -160,6 +189,7 @@ class TemplateConditionStates private constructor(
                         modelName = target.modelName,
                         animationName = target.animationName,
                         animationMode = target.animationMode,
+                        idleAnimations = target.idleAnimations,
                         particleSysBones = target.particleSysBones,
                         showSubObjects = target.showSubObjects,
                         hideSubObjects = target.hideSubObjects,

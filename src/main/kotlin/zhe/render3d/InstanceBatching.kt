@@ -69,10 +69,13 @@ class UnitPose(
      * the presentation channel that replaces wheel spin for vehicles
      * whose motion is a scrolling track texture. Computed by the
      * caller from distance travelled
-     * ([UnitPoseComposer.treadOffset]); the planner's packed instance
-     * format is unchanged, and the GL layer adds this offset to the
-     * track meshes' V coordinate when app integration lands. 0 = no
-     * scroll (the slice-14 behavior for every existing caller).
+     * ([UnitPoseComposer.treadOffset]). Slice 28: the offset is now
+     * PACKED into the instance stream (at
+     * [InstanceBatchPlanner.TREAD_OFFSET]) and the GL layer applies
+     * it to the U coordinate of tread-flagged vertices only (see
+     * [RenderTri.tread]) — the triangle soup no longer hides which
+     * triangles are tracks. 0 = no scroll (the slice-14 behavior for
+     * every existing caller).
      */
     val treadScrollUv: Float = 0f
 ) {
@@ -86,7 +89,9 @@ class UnitInstance(
     /** Model matrix: `translation(position) * rotationZ(facing)`. */
     val matrix: Mat4,
     /** House tint multiplier, RGB in the low 24 bits. */
-    val tint: Int
+    val tint: Int,
+    /** Slice 28: tread-scroll UV offset carried from the pose (0 for non-tracked units). */
+    val treadScrollUv: Float = 0f
 )
 
 /** All instances that share one template's geometry — one GPU batch. */
@@ -97,11 +102,14 @@ class InstanceBatch(
 
 object InstanceBatchPlanner {
 
-    /** Floats per instance in the packed layout: mat4 (16) + tint RGB (3). */
-    const val INSTANCE_FLOATS = 19
+    /** Floats per instance in the packed layout: mat4 (16) + tint RGB (3) + tread scroll (1). */
+    const val INSTANCE_FLOATS = 20
 
     /** Float offset of the tint RGB triple inside one packed instance. */
     const val TINT_OFFSET = 16
+
+    /** Slice 28: float offset of the tread-scroll UV offset inside one packed instance. */
+    const val TREAD_OFFSET = 19
 
     /** Bytes per instance in the packed layout (uploaded per frame). */
     const val INSTANCE_BYTES = INSTANCE_FLOATS * 4
@@ -117,7 +125,8 @@ object InstanceBatchPlanner {
         for (pose in poses) {
             var matrix = Mat4.translation(pose.position) * Mat4.rotationZ(pose.facingRad)
             if (pose.partMatrix != null) matrix = matrix * pose.partMatrix
-            byKey.getOrPut(pose.templateKey) { mutableListOf() } += UnitInstance(matrix, pose.tint)
+            byKey.getOrPut(pose.templateKey) { mutableListOf() } +=
+                UnitInstance(matrix, pose.tint, pose.treadScrollUv)
         }
         return byKey.map { (key, instances) -> InstanceBatch(key, instances) }
     }
@@ -159,6 +168,7 @@ object InstanceBatchPlanner {
             out[o++] = ((inst.tint shr 16) and 0xFF) / 255f
             out[o++] = ((inst.tint shr 8) and 0xFF) / 255f
             out[o++] = (inst.tint and 0xFF) / 255f
+            out[o++] = inst.treadScrollUv
         }
         return out
     }

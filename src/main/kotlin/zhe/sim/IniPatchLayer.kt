@@ -65,6 +65,8 @@ class IniPatchLayer private constructor(
     val specialPowerDoc: IniDocument?,
     val objectCreationListDoc: IniDocument?,
     val upgradeDoc: IniDocument?,
+    /** Slice 28: the patch's Science.ini, same single-document rule as the other roles. */
+    val scienceDoc: IniDocument? = null,
     /** Total .ini entries seen in the source archive. */
     val totalIniEntries: Int,
     /** Entries routed into one of the simulation roles above. */
@@ -106,6 +108,7 @@ class IniPatchLayer private constructor(
             var specialPowerDoc: IniDocument? = null
             var objectCreationListDoc: IniDocument? = null
             var upgradeDoc: IniDocument? = null
+            var scienceDoc: IniDocument? = null
             val consumed = mutableListOf<String>()
             val unconsumed = mutableListOf<String>()
 
@@ -141,6 +144,7 @@ class IniPatchLayer private constructor(
                     path == "data\\ini\\specialpower.ini" -> { consumed += path; specialPowerDoc = single(doc) ?: specialPowerDoc }
                     path == "data\\ini\\objectcreationlist.ini" -> { consumed += path; objectCreationListDoc = single(doc) ?: objectCreationListDoc }
                     path == "data\\ini\\upgrade.ini" -> { consumed += path; upgradeDoc = single(doc) ?: upgradeDoc }
+                    path == "data\\ini\\science.ini" -> { consumed += path; scienceDoc = single(doc) ?: scienceDoc }
                     else -> unconsumed += path
                 }
             }
@@ -155,6 +159,7 @@ class IniPatchLayer private constructor(
                 specialPowerDoc = specialPowerDoc,
                 objectCreationListDoc = objectCreationListDoc,
                 upgradeDoc = upgradeDoc,
+                scienceDoc = scienceDoc,
                 totalIniEntries = entries.size,
                 consumedIniEntries = consumed.size,
                 consumedEntries = consumed,

@@ -272,6 +272,128 @@ class ParticleEmitter(
     }
 }
 
+/**
+ * Slice 28: STREAK ribbon geometry. A streak system's particles
+ * form a chain IN SPAWN ORDER (the emitter's particle list is
+ * append-ordered and removals preserve order): each consecutive
+ * pair is one ribbon segment, tail at the older particle, head at
+ * the younger. Widths are the particles' own current sizes (the
+ * template's Size/SizeRate fields, already simulated); color and
+ * alpha are the segment average of its two ends' tracks. The app
+ * turns each segment into a camera-facing quad — no constants are
+ * invented here: not the width, not the color, not the chain.
+ */
+class StreakSegment(
+    val x0: Float, val y0: Float, val z0: Float,
+    val x1: Float, val y1: Float, val z1: Float,
+    /** Ribbon width at the tail (older) end. */
+    val width0: Float,
+    /** Ribbon width at the head (younger) end. */
+    val width1: Float,
+    val r: Float, val g: Float, val b: Float, val a: Float
+)
+
+object StreakGeometry {
+    /** The ribbon segments of one live streak emitter (empty when fewer than two particles live). */
+    fun segments(emitter: ParticleEmitter): List<StreakSegment> {
+        val t = emitter.template
+        if (t.renderKind != ParticleRenderKind.STREAK) return emptyList()
+        val ps = emitter.particles
+        if (ps.size < 2) return emptyList()
+        val out = ArrayList<StreakSegment>(ps.size - 1)
+        for (i in 0 until ps.size - 1) {
+            val tail = ps[i]
+            val head = ps[i + 1]
+            val (r0, g0, b0) = tail.color(t)
+            val (r1, g1, b1) = head.color(t)
+            out += StreakSegment(
+                tail.x, tail.y, tail.z, head.x, head.y, head.z,
+                tail.size, head.size,
+                (r0 + r1) / 2f, (g0 + g1) / 2f, (b0 + b1) / 2f,
+                (tail.alpha(t) + head.alpha(t)) / 2f
+            )
+        }
+        return out
+    }
+}
+
+/**
+ * Slice 28: one tumbling debris piece — the DRAWABLE render kind.
+ * A DRAWABLE template's ParticleName is not a texture but a W3D
+ * model name (the corpus's single DRAWABLE template,
+ * CarCrushGlassDebris, names "GlassShard01"): firing the system
+ * spawns the model as a physical shard that flies outward, tumbles
+ * and falls, living exactly the template's Lifetime. Motion reuses
+ * the template's own fields — OUTWARD velocity sampling, gravity,
+ * velocity damping, AngularRateZ as the tumble rate — through the
+ * same conventions [ParticleEmitter] integrates by. Presentation
+ * state only, seeded like every other FX element.
+ */
+class DebrisPiece(
+    /** The W3D model name to draw (the template's ParticleName). */
+    val modelName: String,
+    var x: Float, var y: Float, var z: Float,
+    var vx: Float, var vy: Float, var vz: Float,
+    var angleRad: Float,
+    val angularRateRad: Float,
+    var ageFrames: Int,
+    val lifeFrames: Int,
+    val velocityDamping: Float,
+    /** The owning template's gravity (same sign convention as particles: positive pulls toward -Z). */
+    val gravity: Float
+) {
+    val alive: Boolean get() = ageFrames < lifeFrames
+}
+
+/** The live debris field of an [FxWorld]: spawn on DRAWABLE fires, step with the world. */
+class DebrisField(seed: Long) {
+    private val rng = FxRng(seed)
+    val pieces = ArrayList<DebrisPiece>()
+
+    /** Spawn one burst of [template] (a DRAWABLE system) at [origin]: BurstCount shards. */
+    fun spawn(template: ParticleSystemTemplate, origin: Vec3) {
+        val count = template.burstCount.sample(rng)
+        var n = count.toInt()
+        if (count - n >= 0.5f) n++
+        repeat(maxOf(1, n)) {
+            val dir = rng.unitVector()
+            val speed = template.velOutward.sample(rng)
+            val life = maxOf(1, template.lifetime.sample(rng).toInt())
+            pieces += DebrisPiece(
+                modelName = template.particleTexture,
+                x = origin.x, y = origin.y, z = origin.z,
+                vx = dir.x * speed, vy = dir.y * speed, vz = dir.z * speed,
+                angleRad = template.angleZ.sample(rng),
+                angularRateRad = template.angularRateZ.sample(rng),
+                ageFrames = 0,
+                lifeFrames = life,
+                velocityDamping = template.velocityDamping.sample(rng).let { if (it == 0f) 1f else it },
+                gravity = template.gravity
+            )
+        }
+    }
+
+    /** Advance every piece one fixed step; dead pieces are dropped. */
+    fun step() {
+        val it = pieces.iterator()
+        while (it.hasNext()) {
+            val p = it.next()
+            p.ageFrames++
+            if (!p.alive) {
+                it.remove()
+                continue
+            }
+            p.vx *= p.velocityDamping
+            p.vy *= p.velocityDamping
+            p.vz = p.vz * p.velocityDamping - p.gravity
+            p.x += p.vx
+            p.y += p.vy
+            p.z += p.vz
+            p.angleRad += p.angularRateRad
+        }
+    }
+}
+
 /** A presentation effect event a game session can fire through [FxWorld]. */
 sealed class FxEvent {
     abstract val fxListName: String
@@ -309,6 +431,9 @@ class FxWorld(
     private val worldSeed = seed
     private var spawnCounter: Long = 0
     val emitters = ArrayList<ParticleEmitter>()
+
+    /** Slice 28: live DRAWABLE debris pieces, stepped with the world. */
+    val debris = DebrisField(seed * 31L + 7L)
     private val queue = ArrayDeque<FxEvent>()
 
     /** Hooks fired by drained events, in order (sounds, light pulses, shakes, scorches, tracers). */
@@ -330,6 +455,13 @@ class FxWorld(
                 position.y + entry.offset.y,
                 position.z + entry.offset.z
             )
+            if (template.renderKind == ParticleRenderKind.DRAWABLE) {
+                // Slice 28: a DRAWABLE system spawns its named W3D
+                // model as debris, never a point-particle emitter.
+                debris.spawn(template, origin)
+                hooks += FxHook("drawable", "${template.name}:${template.particleTexture}", position)
+                continue
+            }
             spawnCounter++
             emitters += ParticleEmitter(template, origin, worldSeed * 1_000_003L + spawnCounter)
         }
@@ -360,5 +492,6 @@ class FxWorld(
             e.step()
             if (e.finished) it.remove()
         }
+        debris.step()
     }
 }

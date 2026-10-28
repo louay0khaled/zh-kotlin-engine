@@ -118,3 +118,172 @@ Android app wiring (rendering the bar, touch input), kernel order
 additions (guard/sell/queue-cancel/sciences), the generals-powers
 shortcut bars (GenPowersShortcutBar*.wnd — same .wnd machinery,
 later), replay/diplomacy/chat windows.
+
+---
+
+# Slice 28 (Track B): ControlBar session-API gaps closed
+
+Everything below was measured from the INI corpus in `out/extract`
+before implementation; no number was guessed. Kernel changes are
+additive: the six standing digests stay bit-identical at the
+30-rate probe paths in BOTH retail and patched configs (verified
+by the sim/game/build/skirmish probes, patched == retail), because
+the new order/event/science state never occurs on probe paths and
+`Simulation.snapshot()` appends science state only when non-empty.
+
+## 1. GUARD family — implemented
+
+- New kernel order `Order.GuardTo(x, y, radius = 0, pursue,
+  flyingOnly)`: a stance that never self-clears.
+- Engagement: the nearest damageable enemy (the kernel's standing
+  `canDamage` rule) inside the guard radius of the ANCHOR and
+  inside the guarder's own VisionRange. Radius 0 in the order
+  means "use the guarder's VisionRange" (template field, INI).
+- Pursue (retail `Command_Guard`): close to weapon AttackRange,
+  then the loop's normal in-range auto-fire takes over.
+  `GUARD_WITHOUT_PURSUIT`: never moves; fires only when a foe
+  steps into weapon range (same order-agnostic in-range path).
+  `GUARD_FLYING_UNITS_ONLY`: foe set restricted to AIRCRAFT
+  kindOf templates. When the area is clear the guarder walks back
+  to its anchor and holds within body radius + 5,000 milli
+  (declared kernel margin constant, not a data value).
+- Bar flow: all three retail buttons carry
+  `Options = OK_FOR_MULTI_SELECT NEED_TARGET_POS` in
+  CommandButton.ini — the press ARMS, the next ground tap anchors
+  (same arm/complete machinery as attack-move).
+- Not modeled (documented): guard-a-specific-OBJECT. The retail
+  Guard button's own INI comment says the NEED_TARGET_OBJECT
+  variant is "legal (thought currently not desired)" — the data
+  ships the point form only, so only the point form exists here.
+- Proof: kernel-level hermetic tests (SimTests `testSimGuard`:
+  chase+engage, beyond-radius ignored, no-pursuit hold) plus
+  session-level press/settle/return/no-pursuit/flying scenarios.
+  The chase is proven at kernel level because a session world is
+  never hermetic for it: a 250-unit guard radius contains a base
+  from most of the map and the opponent economy keeps moving
+  units through it.
+
+## 2. SELL — implemented
+
+- Refund rule, from GameData.ini: the file declares
+  `SellPercentage = 50%` with its own comment "You get this
+  percentage back of the cost to build" (a second constant,
+  `RefundPercent = 50.0%`, agrees). Per-object override:
+  `RefundValue` in the object block ("Sell value (0 = use
+  default)" per Default_Object.ini). Corpus census: RefundValue
+  is declared ONLY on supply centers and tunnel networks —
+  AmericaSupplyCenter BuildCost 2000 / RefundValue 400,
+  GLASupplyStash 1500 / 650, ChinaSupplyCenter 1500 / 450,
+  GLATunnelNetwork 800 / 100 (plus general-variant copies).
+  Everything else refunds BuildCost x SellPercentage.
+- Unwind on sale (all through existing kernel paths): the
+  factory queue is dropped WITHOUT refund (the slice-4
+  destruction rule), builders repairing the structure are
+  released, supply haulers depositing at it leave the loop, the
+  footprint is unblocked, and power follows automatically
+  (production/usage are live-derived every tick). A `Sold`
+  event records tick/id/refund.
+- Refusals (Rejected, never faked): not the human's structure,
+  a mobile unit, a dead structure, a construction site.
+- App: SELL press applies immediately on the selected structure;
+  the refund is reported in the bar message ("refund N").
+
+## 3. CANCEL_UNIT_BUILD / CANCEL_UPGRADE — implemented
+
+- Session API `cancelQueueItem(factoryId, queueIndex)`; the bar
+  presses cancel the primary factory's first queued item OF THAT
+  KIND (the retail buttons are kind-specific:
+  `Command_CancelUnitCreate` / `Command_CancelUpgradeCreate` in
+  the CommandSet data). No item of that kind -> Rejected; the
+  model never substitutes the other kind.
+- Refund rule: there is NO production-cancel refund field
+  anywhere in the INI corpus (GameData's only refund constants
+  are the sell rule above), so the kernel's standing
+  tick-fraction principle — the same one construction cancel
+  uses since slice 17 — is applied and declared as a principle,
+  not a data quote: an item that never started refunds its FULL
+  cost; the in-progress head refunds
+  cost x remainingTicks / totalTicks. This required
+  `ProductionItem.totalTicks`, now recorded at enqueue.
+- The app's ControlBar queue-slot tap now cancels for real
+  through this path (it previously only showed a "queue is
+  read-only" message): the tap enqueues a pending command, the
+  loop thread issues CancelQueueItem through the SelectionModel,
+  and the refund is surfaced in the bar message.
+
+## 4. PURCHASE_SCIENCE — implemented (state), payloads bounded
+
+- Science.ini is parsed into `TemplateDb.sciences`: 96 blocks —
+  78 at `SciencePurchasePointCost = 1`, 18 at 0. The file's own
+  comment states cost 0 means "not purchasable", NOT free; the
+  parser follows the data (cost 0 = cannot be bought).
+  Prerequisites are the whitespace-split `PrerequisiteSciences`
+  list; `IsGrantable = Yes` gates the grant path.
+- `purchaseScience` semantics: rejects unknown science, cost-0
+  science, non-grantable science, already-owned science, unmet
+  prerequisites (the refusal NAMES the first missing one), and
+  insufficient points; on success it deducts the cost, records
+  ownership, and logs `SciencePurchased`. The faction-intrinsic
+  science (`SCIENCE_<faction>`) counts as owned, per the data's
+  prerequisite chains (every purchasable science lists it first).
+- Corpus shape: the 82 PURCHASE_SCIENCE buttons live ONLY in
+  `SCIENCE_<FACTION>_CommandSetRank1/3/8` sets (plus challenge
+  variants) — they resolve through the same CommandSetResolver
+  as every other set (proven against the real corpus in tests).
+- Documented boundary: science POINTS enter only via the session
+  grant API (`grantSciencePoints` / `grantScience`). The kernel
+  models no experience/rank progression, so rank sciences arrive
+  by grant, exactly as a scenario or a future XP system would
+  award them. Science OWNERSHIP state is real and persistent in
+  the sim; the payload effects of General's powers are NOT
+  modeled (see gap 6). The app has no Generals-powers screen;
+  the purchase performs the real state change through any
+  resolved page containing such a button.
+
+## 5. TARGETED SPECIAL_POWER — implemented for superweapons
+
+- Measured: the retail superweapon launch buttons ARE
+  SPECIAL_POWER buttons naming exactly their structure's
+  SpecialPowerTemplate — `Command_FireParticleUplinkCannon` ->
+  `SuperpowerParticleUplinkCannon` (ParticleUplinkCannon),
+  `Command_ScudStorm` -> ScudStorm, `Command_NeutronMissile` ->
+  NeutronMissile; their Options include NEED_TARGET_POS +
+  NEED_SPECIAL_POWER_SCIENCE.
+- Bar flow: the press ARMS only when the button's named power
+  equals the selected structure's resolved superweapon power;
+  the next ground tap completes through the EXISTING
+  superweapon-targeting flow (`LaunchSuperweapon` intent -> the
+  slice-20 charge-gated launch). An uncharged structure rejects
+  the launch; the charge is the gate.
+- Still Unsupported, by name: the command-center General's
+  powers on that same page (SpectreGunship, LeafletDrop,
+  A10ThunderboltMissileStrike, Paradrop, SpyDrone,
+  EmergencyRepair, DaisyCutter, SpySatellite). Their payloads
+  are ObjectCreationList effects the kernel never resolved into
+  specs, so there is no honest effect to execute; the model
+  returns Unsupported naming this gap instead of arming a
+  launch that would do nothing.
+- Declared simplification: NEED_SPECIAL_POWER_SCIENCE gating is
+  not applied to structure launches — per the slice-20 model the
+  built structure + its charge is the gate.
+
+## Cross-cutting
+
+- New events `Sold`, `QueueCancelled`, `SciencePurchased`,
+  `ScienceGranted`. AudioDirector counts all four as unmapped
+  (no cue for them is named anywhere in the loaded audio data),
+  following the slice-19/20 precedent: counted, never faked.
+- TemplateStore binary cache FORMAT_VERSION 1 -> 2 (per-object
+  RefundValue; sciences + SellPercentage in the db section);
+  round-trip equality tests extended to cover both.
+- Tests: 1,940/1,940 checks pass in this worktree's
+  configuration (+130 over the pre-change code in the identical
+  configuration; sections guarded on out/merged + data/*.big
+  skip here exactly as they did before). All six digests
+  verified bit-identical, retail and patched.
+- Known pre-existing worktree-only failure, unrelated: the
+  build.sh REPLAY VIDEO stage reads
+  `out/Tournament Tundra-textured.png`, which the TEXTURED
+  RENDER stage generates only when data/ texture archives
+  exist; they don't in this worktree, so that stage skips and
+  the replay stage throws. It touches no slice-28 path.

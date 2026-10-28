@@ -25,6 +25,7 @@ import zhe.render3d.TemplateModels
 import zhe.render3d.TerrainBaker
 import zhe.render3d.TerrainHeightfield
 import zhe.render3d.TerrainTextureSet
+import zhe.render3d.Skinner
 import zhe.render3d.TemplateConditionStates
 import zhe.render3d.TextureLibrary
 import zhe.render3d.UnitRig
@@ -413,6 +414,28 @@ class FxAssets(
     fun newWorld(seed: Long): FxWorld = FxWorld(particleDb, fxListDb, seed)
 }
 
+/**
+ * Slice 28: one template's skinning assets — the skin model joined
+ * with its skeleton (see [Skinner.withSkeleton]) and every
+ * animation the template's condition states reference, resolved to
+ * its own W3D file (the census convention: one animation per file,
+ * the file named after the animation). Animation lookup is by
+ * lowercase animation name.
+ */
+class SkinAssets(
+    /** The skin model with the skeleton's hierarchy + fixups joined in. */
+    val model: W3dModel,
+    /** The texture libraries the model's render data builds through (the bundle's own chain). */
+    val libraries: List<TextureLibrary>,
+    /** The base model's tree-texture override, if any (mirrors the rigid path). */
+    val treeTextureName: String?,
+    /** Lowercase animation name -> decoded animation for this template's skeleton. */
+    val animations: Map<String, W3dAnimation>
+) {
+    fun animation(name: String?): W3dAnimation? =
+        name?.substringAfterLast('.')?.lowercase()?.let { animations[it] }
+}
+
 class GameBundle(
     val session: GameSession,
     val staticTris: List<RenderTri>,
@@ -655,6 +678,79 @@ class GameBundle(
             onlyMeshes = part.meshNames
         )
         return if (data.completeMeshCount == 0) null else data
+    }
+
+    // ------------------------------------------------------------ slice 28: skinning assets
+
+    private val skinCache = HashMap<String, SkinAssets?>()
+
+    /**
+     * The template's skinning assets, or null when the template is
+     * not a skinned model (the overwhelming majority — vehicles and
+     * structures take the rigid instanced path). A template
+     * qualifies when its base model carries decodable vertex
+     * influences AND a skeleton resolves: the skeleton's name comes
+     * from the template's own condition-state animation references
+     * (the part before the dot — the INI names it explicitly), with
+     * the measured *_SKN -> *_SKL sibling convention as fallback
+     * (62 of 75 skin files have the sibling; the rest are named by
+     * their states). Animations resolve one file per animation
+     * name, filtered to this skeleton's hierarchy.
+     */
+    fun skinAssetsFor(templateName: String): SkinAssets? = synchronized(skinCache) {
+        if (skinCache.containsKey(templateName)) return skinCache[templateName]
+        val built = buildSkinAssets(templateName)
+        skinCache[templateName] = built
+        built
+    }
+
+    private fun buildSkinAssets(templateName: String): SkinAssets? {
+        val states = fxAssets?.conditionStates ?: return null
+        val ex = extractedModel(templateName) ?: return null
+        if (!Skinner.hasSkinnedMeshes(ex.model)) return null
+        val templateStates = states.statesOf(templateName)
+        // Every animation reference this template declares, in
+        // authored order (state animations + idle animations).
+        val refs = LinkedHashSet<String>()
+        for (s in templateStates) {
+            s.animationName?.let { refs += it }
+            for (idle in s.idleAnimations) refs += idle.animationName
+        }
+        val skeletonName = refs.firstOrNull()?.substringBeforeLast('.')
+            ?: models.baseModelOf(templateName)?.modelName?.replace(
+                Regex("(?i)_SKN$"), "_SKL"
+            )
+            ?: return null
+        val skelFound = w3dArchives.firstNotNullOfOrNull { SceneBuilder.findModelBytes(it, skeletonName) }
+            ?: return null
+        val skeleton = try {
+            W3dGeometryExtractor.extract(skelFound.first, skelFound.second)
+        } catch (e: Exception) {
+            null
+        } ?: return null
+        if (skeleton.pivots.isEmpty()) return null
+        val joined = Skinner.withSkeleton(ex.model, skeleton)
+        val animations = HashMap<String, W3dAnimation>()
+        for (ref in refs) {
+            val animName = ref.substringAfterLast('.')
+            val found = w3dArchives.firstNotNullOfOrNull { SceneBuilder.findModelBytes(it, animName) }
+                ?: continue
+            val decoded = try {
+                W3dAnimationExtractor.extract(found.first, found.second)
+            } catch (e: Exception) {
+                emptyList()
+            }
+            for (a in decoded) {
+                if (a.hierarchyName.equals(skeleton.hierarchyName, ignoreCase = true) &&
+                    a.name.equals(animName, ignoreCase = true)
+                ) {
+                    animations[a.name.lowercase()] = a
+                }
+            }
+        }
+        if (animations.isEmpty()) return null
+        val ref2 = models.baseModelOf(templateName)
+        return SkinAssets(joined, libraries, ref2?.treeTextureName, animations)
     }
 }
 

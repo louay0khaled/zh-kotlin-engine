@@ -80,6 +80,36 @@ class FxRng(seed: Long) {
     }
 }
 
+/**
+ * Slice 28: how a template's particles are RENDERED, from its
+ * authored Type field — the four values the census found in the
+ * corpus (PARTICLE 1052, STREAK 30, VOLUME_PARTICLE 4, DRAWABLE 1).
+ * Slice 27 simulated all four as point particles; the render kind
+ * is what the presentation layer now branches on.
+ */
+enum class ParticleRenderKind {
+    /** A camera-facing billboard that spins with its angleZ (the PARTICLE default). */
+    BILLBOARD,
+
+    /** A ribbon: consecutive particles of one emitter chain into camera-facing segments (STREAK). */
+    STREAK,
+
+    /** An expanding volume flare: an unrotated billboard scaled by the particle's growing size (VOLUME_PARTICLE). */
+    VOLUME,
+
+    /** Not a particle at all: spawn the named W3D drawable as tumbling debris (DRAWABLE). */
+    DRAWABLE;
+
+    companion object {
+        fun of(type: String): ParticleRenderKind = when (type.uppercase()) {
+            "STREAK" -> STREAK
+            "VOLUME_PARTICLE" -> VOLUME
+            "DRAWABLE" -> DRAWABLE
+            else -> BILLBOARD
+        }
+    }
+}
+
 /** One key of an AlphaN track: alpha lerps between [valueMin]..[valueMax] (sampled per particle) at [frame]. */
 class FxAlphaKey(val value: FxRange, val frame: Int)
 
@@ -164,6 +194,9 @@ class ParticleSystemTemplate(
     val slaveSystem: String?,
     val slavePosOffset: Vec3
 ) {
+    /** Slice 28: the render kind implied by [type] (see [ParticleRenderKind]). */
+    val renderKind: ParticleRenderKind get() = ParticleRenderKind.of(type)
+
     companion object {
         private fun yes(text: String?): Boolean = text?.trim().equals("Yes", ignoreCase = true)
 

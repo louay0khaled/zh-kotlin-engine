@@ -49,7 +49,7 @@ object TemplateStore {
         val patchConsumedIniEntries: Int
     )
 
-    const val FORMAT_VERSION = 1
+    const val FORMAT_VERSION = 2 // slice 28: + ObjectTemplate.refundValue, TemplateDb sciences + sell percentage
 
     private val MAGIC = byteArrayOf(0x5A, 0x48, 0x54, 0x53) // "ZHTS"
 
@@ -238,6 +238,7 @@ object TemplateStore {
             out.writeBoolean(o.superweapon != null)
             if (o.superweapon != null) superweapon(o.superweapon)
             str(o.energyUpgradeName)
+            out.writeInt(o.refundValue)
         }
 
         fun db(db: TemplateDb) {
@@ -289,6 +290,16 @@ object TemplateStore {
                 for ((trigger, target) in swaps) { out.writeUTF(trigger); out.writeUTF(target) }
             }
             stringMap(db.research.baseSetByObject)
+            // Slice 28: sell percentage + the science catalog.
+            out.writeInt(db.sellPercentageTenThousandths)
+            out.writeInt(db.sciences.size)
+            for ((k, s) in db.sciences) {
+                out.writeUTF(k)
+                out.writeUTF(s.name)
+                out.writeInt(s.purchasePointCost)
+                out.writeBoolean(s.grantable)
+                stringList(s.prerequisites)
+            }
         }
 
         fun models(models: TemplateModels) {
@@ -448,7 +459,8 @@ object TemplateStore {
                 commandSetName = commandSetName,
                 immortal = immortal,
                 superweapon = superweapon,
-                energyUpgradeName = energyUpgradeName
+                energyUpgradeName = energyUpgradeName,
+                refundValue = inp.readInt()
             )
         }
 
@@ -505,6 +517,21 @@ object TemplateStore {
                 swapsByObject[key] = swaps
             }
             val research = ResearchGraph(upgrades, contentsBySet, swapsByObject, stringMap())
+            val sellPct = inp.readInt()
+            val scienceCount = count()
+            val sciences = LinkedHashMap<String, ScienceStats>()
+            repeat(scienceCount) {
+                val key = inp.readUTF()
+                val sName = inp.readUTF()
+                val sCost = inp.readInt()
+                val sGrantable = inp.readBoolean()
+                sciences[key] = ScienceStats(
+                    name = sName,
+                    purchasePointCost = sCost,
+                    prerequisites = stringList(),
+                    grantable = sGrantable
+                )
+            }
             return TemplateDb.restored(
                 objects = objects,
                 weapons = weapons,
@@ -522,7 +549,9 @@ object TemplateStore {
                 buildSpeedMilli = buildSpeed,
                 minDistFromEdgeOfMapForBuildMilli = minDist,
                 allowedHeightVariationForBuildingMilli = allowedHeight,
-                supplyBuildBorderMilli = supplyBorder
+                supplyBuildBorderMilli = supplyBorder,
+                sciences = sciences,
+                sellPercentageTenThousandths = sellPct
             )
         }
 

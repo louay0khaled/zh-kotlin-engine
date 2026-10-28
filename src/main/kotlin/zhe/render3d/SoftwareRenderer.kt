@@ -22,7 +22,16 @@ class RenderTri(
      * depth write, resolved from the mesh's W3D shader. OPAQUE is the
      * default, so every pre-slice-15 construction renders unchanged.
      */
-    val blend: BlendSpec = BlendSpec.OPAQUE
+    val blend: BlendSpec = BlendSpec.OPAQUE,
+    /**
+     * Slice 28: true when this triangle's authored per-face texture
+     * is a dedicated tread texture (see [TreadTracks]) — the GL
+     * layer adds the instance's tread-scroll offset to these
+     * triangles' U coordinates, and to no others. False for every
+     * pre-slice-28 construction, so static/software renders are
+     * unchanged.
+     */
+    val tread: Boolean = false
 )
 
 /**

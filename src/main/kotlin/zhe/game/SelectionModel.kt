@@ -13,27 +13,39 @@ import zhe.gui.ResolvedCommandButton
  *  1. click / drag selects your units (shift adds); the primary
  *     (first still-valid selected entity) lends its command set to
  *     the bar;
- *  2. bar buttons act at once (train, research, stop) or ARM a
- *     targeting state (build, rally point, attack-move — the
- *     buttons whose INI Options carry NEED_TARGET_POS, plus
- *     DOZER_CONSTRUCT, whose placement ghost is the targeting
- *     state), and the next ground click completes the order;
+ *  2. bar buttons act at once (train, research, stop, sell,
+ *     queue-cancel, science purchase) or ARM a targeting state
+ *     (build, rally point, attack-move, guard, a structure's own
+ *     superweapon launch — the buttons whose INI Options carry
+ *     NEED_TARGET_POS, plus DOZER_CONSTRUCT, whose placement
+ *     ghost is the targeting state), and the next ground click
+ *     completes the order;
  *  3. right-click equivalents (move / attack) issue directly on
  *     the current selection.
  *
  * Honesty contract: an intent the session/kernel cannot execute
  * comes back [OrderResult.Unsupported] with the missing capability
  * named — it is NEVER silently mapped onto a different order.
- * The unsupported set today, each verified against the kernel:
- *  - GUARD / GUARD_WITHOUT_PURSUIT / GUARD_FLYING_UNITS_ONLY:
- *    [zhe.sim.Order] has only Idle / MoveTo / AttackMoveTo;
- *  - SELL: the kernel has no sell / structure-removal path;
- *  - CANCEL_UNIT_BUILD / CANCEL_UPGRADE: GameSession exposes the
- *    factory queue read-only; there is no cancel-item API;
- *  - PURCHASE_SCIENCE and the command-center SPECIAL_POWER
- *    buttons: GameSession has no science-purchase API and no
- *    targeted-power launch for command centers (superweapon
- *    STRUCTURES do launch — [OrderIntent.LaunchSuperweapon]);
+ *
+ * Slice 28 closed the original gap set: GUARD (all three kinds,
+ * the kernel's [zhe.sim.Order.GuardTo]), SELL
+ * ([GameSession.sellStructure]), CANCEL_UNIT_BUILD /
+ * CANCEL_UPGRADE ([GameSession.cancelQueueItem] — also what a
+ * production-queue slot tap dispatches), PURCHASE_SCIENCE
+ * ([GameSession.purchaseScience]) and targeted SPECIAL_POWER
+ * buttons whose power is the selected structure's own superweapon
+ * spec (armed here, completed through the existing
+ * [OrderIntent.LaunchSuperweapon] flow). The unsupported set
+ * today, each verified against the kernel:
+ *  - SPECIAL_POWER buttons whose power is NOT the primary's own
+ *    structure spec — the command-center / General's powers
+ *    (Spy Drone, A10 Strike, Paradrop, …): their payloads are
+ *    ObjectCreationList effects the kernel never resolved into
+ *    specs (only structure-bound powers were, in slice 20);
+ *  - guarding a specific OBJECT (the retail Guard button ships
+ *    NEED_TARGET_POS; its own block comment calls the object
+ *    form "legal (thought currently not desired)") — the point
+ *    form is the data's shipped form and the one modeled;
  *  - every other command kind (FIRE_WEAPON, EVACUATE,
  *    SWITCH_WEAPON, …): no kernel order corresponds.
  *
@@ -68,14 +80,28 @@ class SelectionModel(val session: GameSession) {
         data class CancelConstruction(val siteId: Int) : OrderIntent
         data class LaunchSuperweapon(val structureId: Int, val xMilli: Long, val yMilli: Long) : OrderIntent
 
-        /** No kernel Guard order exists — always [OrderResult.Unsupported]. */
-        data class Guard(val entityIds: Collection<Int>, val xMilli: Long, val yMilli: Long) : OrderIntent
+        /**
+         * Guard the anchor point — see [zhe.sim.Order.GuardTo] for
+         * the stance semantics. [pursue] false = the
+         * GUARD_WITHOUT_PURSUIT button; [flyingOnly] = the
+         * GUARD_FLYING_UNITS_ONLY button.
+         */
+        data class Guard(
+            val entityIds: Collection<Int>,
+            val xMilli: Long,
+            val yMilli: Long,
+            val pursue: Boolean = true,
+            val flyingOnly: Boolean = false
+        ) : OrderIntent
 
-        /** No kernel sell path exists — always [OrderResult.Unsupported]. */
+        /** Sell a completed own structure; the refund rides on the Applied detail. */
         data class Sell(val entityId: Int) : OrderIntent
 
-        /** No session cancel-queue API exists — always [OrderResult.Unsupported]. */
+        /** Cancel one queued production/research item at a factory; the refund rides on the Applied detail. */
         data class CancelQueueItem(val factoryId: Int, val queueIndex: Int) : OrderIntent
+
+        /** Buy a science with science points (Science.ini rules via the session). */
+        data class PurchaseScience(val scienceName: String) : OrderIntent
     }
 
     /** The outcome of issuing an [OrderIntent]. */
@@ -185,6 +211,11 @@ class SelectionModel(val session: GameSession) {
 
     fun orderStopSelected(): OrderResult = issue(OrderIntent.Stop(selectedIds))
 
+    /** Guard order for the current selection at a point (slice 28). */
+    fun orderGuardSelected(
+        xMilli: Long, yMilli: Long, pursue: Boolean = true, flyingOnly: Boolean = false
+    ): OrderResult = issue(OrderIntent.Guard(selectedIds, xMilli, yMilli, pursue, flyingOnly))
+
     /** Issue any intent against the session. Unsupported kinds never reach the session. */
     fun issue(intent: OrderIntent): OrderResult = when (intent) {
         is OrderIntent.Move -> counted(intent.entityIds.size) {
@@ -239,12 +270,26 @@ class SelectionModel(val session: GameSession) {
             } else {
                 OrderResult.Rejected("not your superweapon, unfinished, or not charged")
             }
-        is OrderIntent.Guard ->
-            OrderResult.Unsupported("the kernel order set (Idle/MoveTo/AttackMoveTo) has no Guard order")
-        is OrderIntent.Sell ->
-            OrderResult.Unsupported("the kernel has no sell / structure-removal path")
-        is OrderIntent.CancelQueueItem ->
-            OrderResult.Unsupported("GameSession exposes the factory queue read-only; no cancel-item API")
+        is OrderIntent.Guard -> counted(intent.entityIds.size) {
+            session.orderGuard(
+                intent.entityIds, intent.xMilli, intent.yMilli,
+                pursue = intent.pursue, flyingOnly = intent.flyingOnly
+            )
+        }
+        is OrderIntent.Sell -> {
+            val refund = session.sellStructure(intent.entityId)
+            if (refund >= 0) OrderResult.Applied(1, "refund $refund")
+            else OrderResult.Rejected("not your completed structure (a construction site is cancelled, not sold)")
+        }
+        is OrderIntent.CancelQueueItem -> {
+            val refund = session.cancelQueueItem(intent.factoryId, intent.queueIndex)
+            if (refund >= 0) OrderResult.Applied(1, "refund $refund")
+            else OrderResult.Rejected("no queued item at that slot of your factory")
+        }
+        is OrderIntent.PurchaseScience -> {
+            val reason = session.purchaseScience(intent.scienceName)
+            if (reason == null) OrderResult.Applied(1) else OrderResult.Rejected(reason)
+        }
     }
 
     private fun counted(requested: Int, run: () -> Int): OrderResult {
@@ -332,22 +377,83 @@ class SelectionModel(val session: GameSession) {
                 is OrderResult.Rejected -> PressResult.Rejected(r.reason)
                 is OrderResult.Unsupported -> unsupported(r.reason)
             }
-            "GUARD", "GUARD_WITHOUT_PURSUIT", "GUARD_FLYING_UNITS_ONLY" ->
-                unsupported("the kernel order set has no Guard order")
-            "SELL" ->
-                unsupported("the kernel has no sell / structure-removal path")
-            "CANCEL_UNIT_BUILD" ->
-                unsupported("GameSession exposes the factory queue read-only; no cancel-item API")
-            "CANCEL_UPGRADE" ->
-                unsupported("GameSession exposes the factory queue read-only; no cancel-research API")
-            "PURCHASE_SCIENCE" ->
-                unsupported("GameSession has no science-purchase API")
+            "GUARD", "GUARD_WITHOUT_PURSUIT", "GUARD_FLYING_UNITS_ONLY" -> {
+                // All three retail buttons carry NEED_TARGET_POS:
+                // the press arms, the next ground click anchors.
+                if (selectedIds.isEmpty()) return PressResult.Rejected("nothing selected")
+                arm(button, primary?.id ?: selectedIds.first())
+                PressResult.Armed(def.name)
+            }
+            "SELL" -> {
+                val p = needPrimary() ?: return PressResult.Rejected("nothing selected")
+                if (!p.isStructure) return PressResult.Rejected("only a structure can be sold")
+                when (val r = issue(OrderIntent.Sell(p.id))) {
+                    is OrderResult.Applied -> PressResult.Applied(r)
+                    is OrderResult.Rejected -> PressResult.Rejected(r.reason)
+                    is OrderResult.Unsupported -> unsupported(r.reason)
+                }
+            }
+            "CANCEL_UNIT_BUILD", "CANCEL_UPGRADE" -> {
+                // The retail cancel buttons sit on ONE queue slot;
+                // as a bar press they cancel the primary factory's
+                // first queued item OF THE BUTTON'S KIND (the queue
+                // slot tap in the app cancels by exact index — see
+                // OrderIntent.CancelQueueItem). Nothing of the kind
+                // queued is a refusal, never a substitute cancel.
+                val p = needPrimary() ?: return PressResult.Rejected("nothing selected")
+                val queue = session.factoryQueue(p.id)
+                val wantResearch = kind == "CANCEL_UPGRADE"
+                val index = queue.indexOfFirst { it.isResearch == wantResearch }
+                if (index < 0) {
+                    return PressResult.Rejected(
+                        if (wantResearch) "no research is queued at ${p.templateName}"
+                        else "no unit is queued at ${p.templateName}"
+                    )
+                }
+                when (val r = issue(OrderIntent.CancelQueueItem(p.id, index))) {
+                    is OrderResult.Applied -> PressResult.Applied(r)
+                    is OrderResult.Rejected -> PressResult.Rejected(r.reason)
+                    is OrderResult.Unsupported -> unsupported(r.reason)
+                }
+            }
+            "PURCHASE_SCIENCE" -> {
+                if (primary == null) return PressResult.Rejected("nothing selected")
+                val science = def.scienceName
+                    ?: return PressResult.Rejected("${def.name} names no science")
+                when (val r = issue(OrderIntent.PurchaseScience(science))) {
+                    is OrderResult.Applied -> PressResult.Applied(r)
+                    is OrderResult.Rejected -> PressResult.Rejected(r.reason)
+                    is OrderResult.Unsupported -> unsupported(r.reason)
+                }
+            }
             "SPECIAL_POWER", "SPECIAL_POWER_FROM_SHORTCUT",
-            "SPECIAL_POWER_CONSTRUCT", "SPECIAL_POWER_CONSTRUCT_FROM_SHORTCUT" ->
-                unsupported(
-                    "GameSession has no targeted special-power launch for this button " +
-                        "(superweapon structures launch via OrderIntent.LaunchSuperweapon)"
-                )
+            "SPECIAL_POWER_CONSTRUCT", "SPECIAL_POWER_CONSTRUCT_FROM_SHORTCUT" -> {
+                // Slice 28: a targeted power launches through the
+                // existing superweapon flow when — and only when —
+                // the button's power IS the selected structure's
+                // own resolved spec (the slice-20 chain: the
+                // Particle Cannon / SCUD Storm / Nuclear Missile
+                // launch buttons name exactly their structure's
+                // SpecialPowerTemplate). Everything else (the
+                // command-center General's powers) rides on
+                // ObjectCreationList payloads the kernel never
+                // resolved, and stays Unsupported, named as such.
+                val p = needPrimary() ?: return PressResult.Rejected("nothing selected")
+                val power = def.specialPowerName
+                val own = session.superweaponPowerName(p.id)
+                when {
+                    power == null ->
+                        PressResult.Rejected("${def.name} names no special power")
+                    own != null && own.equals(power, ignoreCase = true) -> {
+                        arm(button, p.id)
+                        PressResult.Armed(def.name)
+                    }
+                    else -> unsupported(
+                        "power $power is an ObjectCreationList General's power the kernel " +
+                            "does not model (only a structure's own superweapon launches, via its launch button)"
+                    )
+                }
+            }
             else -> unsupported("command kind '$kind' is not modeled by GameSession")
         }
     }
@@ -373,6 +479,14 @@ class SelectionModel(val session: GameSession) {
             }
             "SET_RALLY_POINT" -> issue(OrderIntent.SetRally(primaryId, xMilli, yMilli))
             "ATTACK_MOVE" -> issue(OrderIntent.AttackMove(selectedIds, xMilli, yMilli))
+            "GUARD" -> issue(OrderIntent.Guard(selectedIds, xMilli, yMilli))
+            "GUARD_WITHOUT_PURSUIT" ->
+                issue(OrderIntent.Guard(selectedIds, xMilli, yMilli, pursue = false))
+            "GUARD_FLYING_UNITS_ONLY" ->
+                issue(OrderIntent.Guard(selectedIds, xMilli, yMilli, flyingOnly = true))
+            "SPECIAL_POWER", "SPECIAL_POWER_FROM_SHORTCUT",
+            "SPECIAL_POWER_CONSTRUCT", "SPECIAL_POWER_CONSTRUCT_FROM_SHORTCUT" ->
+                issue(OrderIntent.LaunchSuperweapon(primaryId, xMilli, yMilli))
             else -> OrderResult.Unsupported("button ${def.name} does not take a ground target in this model")
         }
     }

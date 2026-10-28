@@ -22,14 +22,21 @@ import zhe.fx.FxWorld
 import zhe.game.GameSession
 import zhe.game.SelectionModel
 import zhe.gui.ResolvedCommandButton
+import zhe.fx.ParticleRenderKind
+import zhe.fx.StreakGeometry
 import zhe.render3d.ClipKind
 import zhe.render3d.InstanceBatch
 import zhe.render3d.InstanceBatchPlanner
 import zhe.render3d.Mat4
+import zhe.render3d.ModelRenderData
 import zhe.render3d.RenderTri
+import zhe.render3d.Skinner
 import zhe.render3d.UnitPose
 import zhe.render3d.UnitPoseComposer
 import zhe.render3d.UnitRig
+import zhe.render3d.W3dAnimation
+import zhe.render3d.buildModelRenderData
+import zhe.render3d.transformTris
 import zhe.sim.SimEvent
 import zhe.w3d.Vec3
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -222,10 +229,7 @@ class GameActivity : Activity(), GameInputListener {
             val side = bundle.session.sim.players[bundle.session.human.id]?.faction
             val bar = ControlBarView(this, cbAssets, cbAssets.modelFor(side))
             bar.onSlotTap = { slot -> onBarSlotTapped(slot) }
-            bar.onQueueTap = {
-                lastAction = "Queue items can't be cancelled yet — the session exposes the queue read-only."
-                bar.shake()
-            }
+            bar.onQueueTap = { index -> onBarQueueTapped(index) }
             controlBarView = bar
             root.addView(
                 bar,
@@ -283,7 +287,7 @@ class GameActivity : Activity(), GameInputListener {
         glView.renderer.unitGeometry = { name -> bundle.geometryFor(name) }
         glView.renderer.unitProvider = { buildUnitPlan() }
         matchStartNanos = System.nanoTime()
-        glView.renderer.overlayProvider = { buildOverlayTris() }
+        glView.renderer.overlayProvider = { buildOverlayTris() + buildDebrisTris() }
         // Parity integration: the FX world + particle provider, and
         // the selection model behind the ControlBar. Fixed seed: the
         // FX layer is deterministic presentation, seeded once.
@@ -447,6 +451,27 @@ class GameActivity : Activity(), GameInputListener {
                 }
                 is SimEvent.Death -> {
                     val pos = worldPosOfEntity(ev.entityId) ?: continue
+                    // Slice 28: a skinned unit's DYING clip becomes a
+                    // dying entry — the kernel removes the entity at
+                    // death, so the presentation layer keeps the body
+                    // for exactly its authored clip (+ a short hold).
+                    val skin = bundle.skinAssetsFor(ev.templateName)
+                    if (skin != null) {
+                        val dyingState = assets.conditionStates.stateFor(
+                            ev.templateName, setOf("DYING")
+                        )?.takeIf { "DYING" in it.conditions }
+                        val anim = dyingState?.animationName?.let { skin.animation(it) }
+                        if (anim != null) {
+                            val nowSec = (System.nanoTime() - matchStartNanos) / 1e9
+                            synchronized(dyingLock) {
+                                dyingEntries += DyingEntry(
+                                    ev.templateName, pos,
+                                    animStates[ev.entityId]?.facing ?: 0f,
+                                    nowSec, anim
+                                )
+                            }
+                        }
+                    }
                     val names = assets.templateDeathFx[ev.templateName.lowercase()] ?: continue
                     synchronized(fxLock) {
                         for (n in names) world.enqueue(FxEvent.Death(n, pos))
@@ -466,6 +491,19 @@ class GameActivity : Activity(), GameInputListener {
      * not alter the sim.
      */
     private fun buildParticleQuads(): List<ParticleQuad> {
+        // Slice 28 integration fix (flagged by Track A, verified):
+        // Particle.color() and StreakSegment colors are on the
+        // AUTHORED 0..255 scale (the INI ColorN keys), while the GL
+        // particle attribute/shader expects 0..1 floats like the
+        // alpha track already is. Before this fix the raw 0..255
+        // values went straight into the shader, so every channel
+        // above 1/255 saturated — additive FX in particular blew
+        // out to white. This provider is the single normalization
+        // point: EVERY ParticleQuad kind built here (PARTICLE
+        // billboards, VOLUME flares, STREAK ribbons) divides its
+        // color by 255 exactly once, here. (DRAWABLE debris does
+        // not pass through ParticleQuad and carries no particle
+        // tint — its tris keep their model texture colors.)
         val world = fxWorld ?: return emptyList()
         val now = System.nanoTime()
         if (fxLastStepNanos == 0L) fxLastStepNanos = now
@@ -488,13 +526,54 @@ class GameActivity : Activity(), GameInputListener {
                 val t = emitter.template
                 val tex = bundle.particleTexture(t.particleTexture)
                 val additive = t.shader.contains("ADDITIVE", ignoreCase = true)
+                if (t.renderKind == ParticleRenderKind.STREAK) {
+                    // Slice 28: a streak is a ribbon through its
+                    // particles in spawn order (see StreakGeometry).
+                    // The side vector is the segment direction crossed
+                    // with the camera forward (right x up), so each
+                    // segment faces the camera at its authored width.
+                    val fx = right.y * up.z - right.z * up.y
+                    val fy = right.z * up.x - right.x * up.z
+                    val fz = right.x * up.y - right.y * up.x
+                    for (seg in StreakGeometry.segments(emitter)) {
+                        if (count >= MAX_PARTICLE_QUADS) break@outer
+                        val dx = seg.x1 - seg.x0
+                        val dy = seg.y1 - seg.y0
+                        val dz = seg.z1 - seg.z0
+                        var sx = dy * fz - dz * fy
+                        var sy = dz * fx - dx * fz
+                        var sz = dx * fy - dy * fx
+                        val sl = kotlin.math.sqrt(sx * sx + sy * sy + sz * sz)
+                        if (sl < 1e-6f) continue
+                        sx /= sl; sy /= sl; sz /= sl
+                        val w0 = seg.width0 / 2f
+                        val w1 = seg.width1 / 2f
+                        out += ParticleQuad(
+                            tex,
+                            floatArrayOf(
+                                seg.x0 - sx * w0, seg.y0 - sy * w0, seg.z0 - sz * w0,
+                                seg.x0 + sx * w0, seg.y0 + sy * w0, seg.z0 + sz * w0,
+                                seg.x1 + sx * w1, seg.y1 + sy * w1, seg.z1 + sz * w1,
+                                seg.x1 - sx * w1, seg.y1 - sy * w1, seg.z1 - sz * w1
+                            ),
+                            seg.r / 255f, seg.g / 255f, seg.b / 255f, seg.a, additive
+                        )
+                        count++
+                    }
+                    continue@outer
+                }
                 for (p in emitter.particles) {
                     if (count >= MAX_PARTICLE_QUADS) break@outer
                     val (cr, cg, cb) = p.color(t)
                     val half = p.size / 2f
                     if (half <= 0f) continue
-                    val cosA = kotlin.math.cos(p.angleZ.toDouble()).toFloat()
-                    val sinA = kotlin.math.sin(p.angleZ.toDouble()).toFloat()
+                    // Slice 28: VOLUME particles are unrotated
+                    // expanding flares — their authored angleZ spin
+                    // does not apply (all four corpus templates are
+                    // lens flares); PARTICLE billboards keep it.
+                    val ang = if (t.renderKind == ParticleRenderKind.VOLUME) 0f else p.angleZ
+                    val cosA = kotlin.math.cos(ang.toDouble()).toFloat()
+                    val sinA = kotlin.math.sin(ang.toDouble()).toFloat()
                     // Billboard corners: the (sx, sy) offset pair is
                     // rotated by the particle's angleZ in the screen
                     // plane, then mapped through the camera basis.
@@ -519,7 +598,7 @@ class GameActivity : Activity(), GameInputListener {
                             c2.first, c2.second, c2.third,
                             c3.first, c3.second, c3.third
                         ),
-                        cr, cg, cb, p.alpha(t), additive
+                        cr / 255f, cg / 255f, cb / 255f, p.alpha(t), additive
                     )
                     count++
                 }
@@ -699,7 +778,49 @@ class GameActivity : Activity(), GameInputListener {
         /** Parity integration: presentation odometer (world units travelled) + last world position. */
         var odometer: Float = 0f
         var lastWp: Vec3? = null
+
+        /** Slice 28: last facing seen for this entity (the death pose keeps it after the entity leaves the snapshot). */
+        var facing: Float = 0f
+
+        /** Slice 28: the embedded one-shot clip player (UNTRIGGERED rigs) + the last fire tick that triggered it. */
+        val rigOneShot = zhe.render3d.OneShotClipPlayer()
+        var lastRigFireTick: Int = -1
     }
+
+    /** Slice 28: per-entity presentation state for skinned (infantry) units. */
+    private class SkinState {
+        /** The active one-shot (firing/preattack clips authored ONCE), played over the ambient clip. */
+        val oneShot = zhe.render3d.OneShotClipPlayer()
+
+        /** Last fire tick that (re)triggered the one-shot, so one shot triggers once. */
+        var lastFireTriggerTick: Int = -1
+
+        /** The current looped ambient clip (move/idle-state animation) + when it started. */
+        var ambientAnim: W3dAnimation? = null
+        var ambientStartSec: Double = 0.0
+
+        /** Idle-cycle position: which IdleAnimation of the current state plays + when it started. */
+        var idlePick: Int = 0
+        var idleAnimName: String? = null
+        var idleStartSec: Double = 0.0
+    }
+
+    private val skinStates = HashMap<Int, SkinState>()
+
+    /** Slice 28: a dying skinned unit, kept on screen for its authored DYING clip after the kernel removes it. */
+    private class DyingEntry(
+        val templateName: String,
+        val pos: Vec3,
+        val facing: Float,
+        val startSec: Double,
+        val anim: W3dAnimation
+    )
+
+    private val dyingEntries = ArrayList<DyingEntry>()
+    private val dyingLock = Any()
+
+    /** Slice 28: quantized skinned render-data cache — (template|anim|frame) -> model-space tris. */
+    private val skinRenderCache = HashMap<String, ModelRenderData>()
 
     private val animStates = HashMap<Int, EntityAnim>()
 
@@ -768,6 +889,7 @@ class GameActivity : Activity(), GameInputListener {
             // sim state; the snapshot stays read-only). It drives the
             // wheel spin and the tread-scroll channel below.
             val st = animStates.getOrPut(ev.id) { EntityAnim() }
+            st.facing = ev.facingRad
             val prevWp = st.lastWp
             if (prevWp != null) {
                 st.odometer += hypot(
@@ -785,6 +907,11 @@ class GameActivity : Activity(), GameInputListener {
                 poses += UnitPose(csKey, wp, ev.facingRad, partMatrix = scaleMat, treadScrollUv = tread)
                 continue
             }
+            // Slice 28: skinned templates (infantry) are drawn by
+            // the skinned path in the overlay builder, posed by
+            // their condition-state animations — never as a
+            // bind-pose instanced unit.
+            if (bundle.skinAssetsFor(ev.templateName) != null) continue
             val rig = bundle.rigFor(ev.templateName)
             val model = if (rig != null && rig.hasArticulation) bundle.model3dFor(ev.templateName) else null
             if (rig == null || model == null || !rig.hasArticulation) {
@@ -793,7 +920,7 @@ class GameActivity : Activity(), GameInputListener {
             }
             anyRigged = true
             updateAim(ev, rig, wp, st, dtSec)
-            val clipFrame = clipFrameFor(rig, ev, snap, st, dtSec, elapsedSec)
+            val (clipFrame, clipLoop) = clipFrameFor(rig, ev, snap, st, dtSec, elapsedSec)
             // Parity integration: wheel spin — one angle for all wheel
             // joints (the composer's contract), from the odometer and
             // the rig's median measured wheel radius.
@@ -804,7 +931,7 @@ class GameActivity : Activity(), GameInputListener {
                 val median = if (radii.isEmpty()) 0f else radii[radii.size / 2]
                 UnitPoseComposer.wheelAngle(st.odometer, median)
             }
-            val posed = UnitPoseComposer.posedPivots(model, rig, clipFrame, st.yaw, st.pitch, wheelAngleRad)
+            val posed = UnitPoseComposer.posedPivots(model, rig, clipFrame, st.yaw, st.pitch, wheelAngleRad, clipLoop)
             val rel = UnitPoseComposer.partMatrices(model, rig, posed)
             if (rig.bodyPart != null) {
                 poses += UnitPose(rig.partKey(ev.templateName, -1), wp, ev.facingRad, partMatrix = scaleMat, treadScrollUv = tread)
@@ -905,7 +1032,14 @@ class GameActivity : Activity(), GameInputListener {
      * AMBIENT loops on the match clock at the clip's own rate;
      * FIRE_SPIN accumulates phase only while the unit fired within
      * the spin window (and holds it otherwise — the barrel coasts to
-     * a stop wherever it was); UNTRIGGERED clips never pose.
+     * a stop wherever it was); UNTRIGGERED (one-shot) clips pose
+     * through the entity's [EntityAnim.rigOneShot] player — slice
+     * 28: the trigger is the entity's Fire events (the kernel models
+     * no deployment state; in retail the deployment sequence runs
+     * as the unit engages, and the first shot is the first modeled
+     * moment it must have completed by). The shot plays once at the
+     * clip's authored rate, unlooped, then the rig returns to bind.
+     * Returns (frame, loop) — loop is false exactly for one-shots.
      */
     private fun clipFrameFor(
         rig: UnitRig,
@@ -914,17 +1048,23 @@ class GameActivity : Activity(), GameInputListener {
         st: EntityAnim,
         dtSec: Float,
         elapsedSec: Double
-    ): Float? {
-        val clip = rig.clip ?: return null
+    ): Pair<Float?, Boolean> {
+        val clip = rig.clip ?: return null to true
         return when (rig.clipKind) {
-            ClipKind.AMBIENT -> ((elapsedSec * clip.frameRate) % clip.numFrames).toFloat()
+            ClipKind.AMBIENT -> ((elapsedSec * clip.frameRate) % clip.numFrames).toFloat() to true
             ClipKind.FIRE_SPIN -> {
                 if (dtSec > 0f && ev.lastFiredTick >= 0 && snap.tick - ev.lastFiredTick <= SPIN_WINDOW_TICKS) {
                     st.spinFrame = (st.spinFrame + dtSec * clip.frameRate) % clip.numFrames
                 }
-                st.spinFrame
+                st.spinFrame to true
             }
-            else -> null
+            else -> {
+                if (ev.lastFiredTick >= 0 && ev.lastFiredTick != st.lastRigFireTick) {
+                    st.lastRigFireTick = ev.lastFiredTick
+                    st.rigOneShot.trigger(clip, "ONCE", elapsedSec)
+                }
+                st.rigOneShot.frameAt(elapsedSec) to false
+            }
         }
     }
 
@@ -973,6 +1113,9 @@ class GameActivity : Activity(), GameInputListener {
 
         /** Parity integration: per-frame billboard cap for the FX layer. */
         const val MAX_PARTICLE_QUADS = 2000
+
+        /** Slice 28: frames a finished DYING pose is held before the body is released (1 s at the authored 30 fps). */
+        const val DYING_HOLD_FRAMES = 30
         const val MIN_PITCH_RAD = -0.2f
         const val MAX_PITCH_RAD = 1.1f
     }
@@ -1030,8 +1173,203 @@ class GameActivity : Activity(), GameInputListener {
             out += flatTri(a, b, c, color)
             out += flatTri(a, c, d, color)
         }
+        // Slice 28: skinned units + dying poses ride the same soup
+        // (they are per-frame vertex work; the instanced path stays
+        // for rigid templates).
+        out += buildSkinnedTris(snap)
         overlayCacheFor = snap
         overlayCache = out
+        return out
+    }
+
+    /**
+     * Slice 28: pose + triangles for every skinned entity of the
+     * snapshot, plus the dying entries the kernel has already
+     * removed. Model-space render data is cached per
+     * (template, animation, integer frame); the per-entity cost is
+     * one transformTris over ~150 triangles.
+     */
+    private fun buildSkinnedTris(snap: GameSession.GameSnapshot): List<RenderTri> {
+        val assets0 = bundle.fxAssets ?: return emptyList()
+        val nowSec = (System.nanoTime() - matchStartNanos) / 1e9
+        val out = ArrayList<RenderTri>()
+        val aliveIds = HashSet<Int>()
+        for (ev in snap.entities) {
+            if (ev.ownerId < 0) continue
+            val assets = bundle.skinAssetsFor(ev.templateName) ?: continue
+            aliveIds += ev.id
+            val st = skinStates.getOrPut(ev.id) { SkinState() }
+            val (anim, frame, loop) = skinPoseFor(ev, snap, st, assets, assets0.conditionStates, nowSec)
+                ?: continue
+            val data = skinnedRenderData(ev.templateName, assets, anim, frame, loop) ?: continue
+            val wp = worldPosOf(ev)
+            val m = Mat4.translation(wp) * Mat4.rotationZ(ev.facingRad)
+            out += transformTris(data.trisModelSpace, m)
+        }
+        skinStates.keys.retainAll(aliveIds)
+        // Dying entries: play the DYING clip once, hold the final
+        // frame for DYING_HOLD_FRAMES more, then let the body go.
+        synchronized(dyingLock) {
+            val it = dyingEntries.iterator()
+            while (it.hasNext()) {
+                val entry = it.next()
+                val assets = bundle.skinAssetsFor(entry.templateName)
+                if (assets == null) { it.remove(); continue }
+                val rate = if (entry.anim.frameRate > 0) entry.anim.frameRate else 30
+                val frame = ((nowSec - entry.startSec) * rate).toFloat()
+                if (frame >= entry.anim.numFrames + DYING_HOLD_FRAMES) {
+                    it.remove()
+                    continue
+                }
+                val data = skinnedRenderData(
+                    entry.templateName, assets, entry.anim,
+                    min(frame, (entry.anim.numFrames - 1).toFloat()), loop = false
+                ) ?: continue
+                val m = Mat4.translation(entry.pos) * Mat4.rotationZ(entry.facing)
+                out += transformTris(data.trisModelSpace, m)
+            }
+        }
+        return out
+    }
+
+    /** Slice 28: cached model-space render data for one skinned pose (quantized to whole frames). */
+    private fun skinnedRenderData(
+        templateName: String,
+        assets: SkinAssets,
+        anim: W3dAnimation,
+        frame: Float,
+        loop: Boolean
+    ): ModelRenderData? {
+        val frameInt = frame.toInt()
+        val key = "$templateName|${anim.name.lowercase()}|$frameInt|$loop"
+        skinRenderCache[key]?.let { return it }
+        if (skinRenderCache.size > 512) skinRenderCache.clear()
+        val placed = Skinner.placedMeshesSkinned(assets.model, anim, frameInt.toFloat(), loop)
+        val data = buildModelRenderData(
+            assets.model, assets.libraries, assets.treeTextureName,
+            placedOverride = placed
+        )
+        if (data.completeMeshCount == 0) return null
+        skinRenderCache[key] = data
+        return data
+    }
+
+    /**
+     * Slice 28: the presentation clip choice for one skinned unit,
+     * driven only by authored data + modeled events:
+     *  1. an active one-shot (firing clips authored ONCE) wins;
+     *  2. firing (last shot inside the spin window): the state's
+     *     USING_WEAPON_A / FIRING_A / PREATTACK_A animation — ONCE
+     *     modes (re)trigger the one-shot on each new shot, LOOP
+     *     modes become the ambient clip while the window lasts;
+     *  3. moving: the MOVING state's animation, looped;
+     *  4. idle: the current health state's IdleAnimation cycle —
+     *     each entry plays its authored frame sub-range once (the
+     *     authored mode is ONCE), then the next entry takes over;
+     *     a state with only an Animation loops it.
+     * Health conditions use the same presentation thresholds as the
+     * condition-state model swap (<=25% REALLYDAMAGED, <=50%
+     * DAMAGED). Returns (animation, frame, loop).
+     */
+    private fun skinPoseFor(
+        ev: GameSession.EntityView,
+        snap: GameSession.GameSnapshot,
+        st: SkinState,
+        assets: SkinAssets,
+        states: zhe.render3d.TemplateConditionStates,
+        nowSec: Double
+    ): Triple<W3dAnimation, Float, Boolean>? {
+        st.oneShot.frameAt(nowSec)?.let { f ->
+            val clip = st.oneShot.activeClip
+            if (clip != null) return Triple(clip, f, false)
+        }
+        val health = when {
+            ev.healthPermille in 1..250 -> setOf("REALLYDAMAGED")
+            ev.healthPermille in 251..500 -> setOf("DAMAGED")
+            else -> emptySet()
+        }
+        fun stateWith(primary: String): zhe.render3d.ConditionStateRef? {
+            val s = states.stateFor(ev.templateName, health + primary) ?: return null
+            return if (primary in s.conditions) s else null
+        }
+        fun loopFrame(anim: W3dAnimation): Float {
+            if (st.ambientAnim !== anim) {
+                st.ambientAnim = anim
+                st.ambientStartSec = nowSec
+            }
+            val rate = if (anim.frameRate > 0) anim.frameRate else 30
+            return (((nowSec - st.ambientStartSec) * rate) % anim.numFrames).toFloat()
+        }
+        val firing = ev.lastFiredTick >= 0 && snap.tick - ev.lastFiredTick <= SPIN_WINDOW_TICKS
+        if (firing) {
+            val fireState = stateWith("USING_WEAPON_A") ?: stateWith("FIRING_A") ?: stateWith("PREATTACK_A")
+            val anim = fireState?.animationName?.let { assets.animation(it) }
+            if (fireState != null && anim != null) {
+                val mode = fireState.animationMode ?: ""
+                if (mode.contains("ONCE", ignoreCase = true)) {
+                    if (st.lastFireTriggerTick != ev.lastFiredTick) {
+                        st.lastFireTriggerTick = ev.lastFiredTick
+                        st.oneShot.trigger(anim, fireState.animationMode, nowSec)
+                    }
+                    st.oneShot.frameAt(nowSec)?.let { f -> return Triple(anim, f, false) }
+                } else {
+                    return Triple(anim, loopFrame(anim), true)
+                }
+            }
+        }
+        if (ev.moving) {
+            val moveState = stateWith("MOVING")
+            val anim = moveState?.animationName?.let { assets.animation(it) }
+            if (anim != null) return Triple(anim, loopFrame(anim), true)
+        }
+        val idleState = states.stateFor(ev.templateName, health)
+        if (idleState != null && idleState.idleAnimations.isNotEmpty()) {
+            val ref = idleState.idleAnimations[st.idlePick % idleState.idleAnimations.size]
+            val anim = assets.animation(ref.animationName)
+            if (anim != null) {
+                val rate = if (anim.frameRate > 0) anim.frameRate else 30
+                val start = (ref.startFrame ?: 0).coerceIn(0, anim.numFrames - 1)
+                val end = (ref.endFrame ?: (anim.numFrames - 1)).coerceIn(start, anim.numFrames - 1)
+                if (st.idleAnimName != ref.animationName) {
+                    st.idleAnimName = ref.animationName
+                    st.idleStartSec = nowSec
+                }
+                var frame = start + ((nowSec - st.idleStartSec) * rate).toFloat()
+                if (frame > end) {
+                    // This idle entry finished: advance the cycle.
+                    st.idlePick++
+                    st.idleAnimName = null
+                    st.idleStartSec = nowSec
+                    frame = start.toFloat()
+                }
+                return Triple(anim, frame, false)
+            }
+        }
+        val idleAnim = idleState?.animationName?.let { assets.animation(it) }
+        if (idleAnim != null) return Triple(idleAnim, loopFrame(idleAnim), true)
+        // No authored clip resolved for the current state: hold the
+        // first known animation at frame 0 rather than dropping the
+        // unit (it still draws, in bind pose).
+        val any = assets.animations.values.firstOrNull() ?: return null
+        return Triple(any, 0f, false)
+    }
+
+    /**
+     * Slice 28: DRAWABLE debris, rebuilt per GL frame from the FX
+     * world's live pieces (the overlay cache is snapshot-paced, so
+     * debris rides its own provider addition). Each piece draws its
+     * named W3D model tumbling about +Z at its authored rate.
+     */
+    private fun buildDebrisTris(): List<RenderTri> {
+        val world = fxWorld ?: return emptyList()
+        val pieces = synchronized(fxLock) { world.debris.pieces.toList() }
+        if (pieces.isEmpty()) return emptyList()
+        val out = ArrayList<RenderTri>()
+        for (p in pieces) {
+            val data = bundle.modelForModelName(p.modelName) ?: continue
+            val m = Mat4.translation(Vec3(p.x, p.y, p.z)) * Mat4.rotationZ(p.angleRad)
+            out += transformTris(data.trisModelSpace, m)
+        }
         return out
     }
 
@@ -1417,7 +1755,11 @@ class GameActivity : Activity(), GameInputListener {
             sm.select(snap, selection)
             when (val r = sm.pressButton(button, snap)) {
                 is SelectionModel.PressResult.Applied ->
-                    lastAction = "${button.label} — done."
+                    lastAction = if (r.result.detail.isNotEmpty()) {
+                        "${button.label} — done (${r.result.detail})."
+                    } else {
+                        "${button.label} — done."
+                    }
                 is SelectionModel.PressResult.Armed -> {
                     barArmed = true
                     lastAction = "${button.label} — tap the target on the map."
@@ -1431,6 +1773,45 @@ class GameActivity : Activity(), GameInputListener {
                     controlBarView?.shake()
                 }
             }
+            }
+            requestPanelRefresh()
+        }
+    }
+
+    /**
+     * Slice 28: one production-queue slot tap on the bar. The
+     * queue the bar draws is the primary structure's, so the tap
+     * cancels exactly that item through the SelectionModel on the
+     * loop thread — the kernel refunds it (full cost before it
+     * starts, the remaining tick fraction for the head item) and
+     * the status line reports the refund. An empty slot or a
+     * non-factory primary answers with the model's refusal and a
+     * shake, never a fake cancel.
+     */
+    private fun onBarQueueTapped(index: Int) {
+        pendingCommands += {
+            val snap = latest
+            val sm = selectionModel
+            if (snap != null && sm != null) {
+                sm.select(snap, selection)
+                val primary = sm.primary(snap)
+                if (primary == null || !primary.isStructure) {
+                    lastAction = "Select a factory to cancel queued items."
+                    controlBarView?.shake()
+                } else {
+                    when (val r = sm.issue(SelectionModel.OrderIntent.CancelQueueItem(primary.id, index))) {
+                        is SelectionModel.OrderResult.Applied ->
+                            lastAction = "Cancelled — ${r.detail}."
+                        is SelectionModel.OrderResult.Rejected -> {
+                            lastAction = "Cancel refused: ${r.reason}"
+                            controlBarView?.shake()
+                        }
+                        is SelectionModel.OrderResult.Unsupported -> {
+                            lastAction = "Cancel not supported — ${r.reason}"
+                            controlBarView?.shake()
+                        }
+                    }
+                }
             }
             requestPanelRefresh()
         }

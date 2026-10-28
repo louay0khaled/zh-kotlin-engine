@@ -223,6 +223,29 @@ data class UpgradeStats(
     val buildTimeTicks: Int
 )
 
+/**
+ * Slice 28: one `Science` block of Science.ini, resolved — the
+ * General's-powers catalog behind PURCHASE_SCIENCE. Every number
+ * is the file's own: [purchasePointCost] is
+ * `SciencePurchasePointCost` verbatim, and the file's own comment
+ * states the rule for 0: "note that this means \"not purchasable\",
+ * NOT \"free\"!" — the kernel enforces exactly that.
+ * [prerequisites] is the `PrerequisiteSciences` list verbatim
+ * (data case; a lone `None` in the data reads as no prerequisites).
+ * [grantable] is `IsGrantable = Yes`; an absent field reads No —
+ * the intrinsic/rank sciences all declare it explicitly.
+ */
+data class ScienceStats(
+    /** The science template name (data case), e.g. SCIENCE_PaladinTank. */
+    val name: String,
+    /** SciencePurchasePointCost: points a purchase deducts; 0 = not purchasable (see class doc). */
+    val purchasePointCost: Int,
+    /** Prerequisite science names (data case), in file order; empty when the data says None. */
+    val prerequisites: List<String>,
+    /** IsGrantable = Yes in the data. */
+    val grantable: Boolean
+)
+
 /** Slice 20: who an upgrade's researched state belongs to, from its CommandButton's Command. */
 enum class ResearchScope { PLAYER, OBJECT }
 
@@ -385,7 +408,18 @@ data class ObjectTemplate(
      * to the player-triggered overcharge ability instead — so it
      * stays null there and the bonus is never applied to it.)
      */
-    val energyUpgradeName: String? = null
+    val energyUpgradeName: String? = null,
+    /**
+     * Slice 28: the Object block's `RefundValue` field — the
+     * template's explicit sell value (the Default_Object.ini
+     * template comment: "Sell value (0 = use default)"). 0 (or an
+     * absent field) means the GameData default applies instead:
+     * [TemplateDb.sellPercentageTenThousandths] of [buildCost].
+     * Census: only the supply centers and tunnel networks declare
+     * a non-zero value (e.g. AmericaSupplyCenter 400 on a 2000
+     * cost, GLATunnelNetwork 100 on 800).
+     */
+    val refundValue: Int = 0
 ) {
     val isStructure: Boolean get() = "STRUCTURE" in kindOf
 }
@@ -628,7 +662,22 @@ class TemplateDb private constructor(
      * template (every FS_SUPPLY_CENTER in the corpus carries that
      * KindOf — 15 of 15) and any supply source.
      */
-    val supplyBuildBorderMilli: Long = 20_000L
+    val supplyBuildBorderMilli: Long = 20_000L,
+    /**
+     * Slice 28: the Science.ini catalog (science name, lowercase →
+     * its stats); empty when no Science document was loaded.
+     * Backs PURCHASE_SCIENCE — see [ScienceStats].
+     */
+    val sciences: Map<String, ScienceStats> = emptyMap(),
+    /**
+     * Slice 28: GameData.ini `SellPercentage` (50% in the extract
+     * set — the file's own comment: "You get this percentage back
+     * of the cost to build") in ten-thousandths: the sell refund
+     * of a structure whose template declares no [ObjectTemplate.refundValue].
+     * The default is the measured retail value, used when a
+     * document set carries no GameData.
+     */
+    val sellPercentageTenThousandths: Int = 5_000
 ) {
     fun objectTemplate(name: String): ObjectTemplate? = objects[name.lowercase()]
 
@@ -657,7 +706,9 @@ class TemplateDb private constructor(
             buildSpeedMilli: Long,
             minDistFromEdgeOfMapForBuildMilli: Long,
             allowedHeightVariationForBuildingMilli: Long,
-            supplyBuildBorderMilli: Long
+            supplyBuildBorderMilli: Long,
+            sciences: Map<String, ScienceStats> = emptyMap(),
+            sellPercentageTenThousandths: Int = 5_000
         ): TemplateDb = TemplateDb(
             objects, weapons, armors, locomotors,
             defaultStartingCash, valuePerSupplyBox, notes,
@@ -666,7 +717,8 @@ class TemplateDb private constructor(
             maxLowEnergyProductionSpeedTenThousandths,
             lowEnergyPenaltyModifierTenThousandths,
             buildSpeedMilli, minDistFromEdgeOfMapForBuildMilli,
-            allowedHeightVariationForBuildingMilli, supplyBuildBorderMilli
+            allowedHeightVariationForBuildingMilli, supplyBuildBorderMilli,
+            sciences, sellPercentageTenThousandths
         )
 
         /**
@@ -685,7 +737,8 @@ class TemplateDb private constructor(
             commandButtonDocs: List<IniDocument> = emptyList(),
             specialPowerDoc: IniDocument? = null,
             objectCreationListDoc: IniDocument? = null,
-            upgradeDoc: IniDocument? = null
+            upgradeDoc: IniDocument? = null,
+            scienceDoc: IniDocument? = null
         ): TemplateDb {
             val notes = mutableListOf<String>()
 
@@ -1146,7 +1199,9 @@ class TemplateDb private constructor(
                             ?.takeIf { it.isNotEmpty() },
                         immortal = immortal,
                         superweapon = superweapon,
-                        energyUpgradeName = energyUpgradeName
+                        energyUpgradeName = energyUpgradeName,
+                        refundValue =
+                            b.field("refundvalue")?.let { parseLeadingLong(it).toInt() } ?: 0
                     )
                 }
             }
@@ -1167,9 +1222,11 @@ class TemplateDb private constructor(
             var edgeDist = 30_000L
             var heightVar = 10_000L
             var supplyBorder = 20_000L
+            var sellPct = 5_000
             gameDataDoc?.blocks?.forEach { b ->
                 b.field("defaultstartingcash")?.let { cash = parseLeadingLong(it).toInt() }
                 b.field("valuepersupplybox")?.let { perBox = parseLeadingLong(it).toInt() }
+                b.field("sellpercentage")?.let { sellPct = parsePercentTenThousandths(it) }
                 b.field("minlowenergyproductionspeed")?.let { minLowSpeed = (parseMilli(it) * 10).toInt() }
                 b.field("maxlowenergyproductionspeed")?.let { maxLowSpeed = (parseMilli(it) * 10).toInt() }
                 b.field("lowenergypenaltymodifier")?.let { lowPenalty = (parseMilli(it) * 10).toInt() }
@@ -1177,6 +1234,29 @@ class TemplateDb private constructor(
                 b.field("mindistfromedgeofmapforbuild")?.let { edgeDist = parseMilli(it) }
                 b.field("allowedheightvariationforbuilding")?.let { heightVar = parseMilli(it) }
                 b.field("supplybuildborder")?.let { supplyBorder = parseMilli(it) }
+            }
+
+            // ---- Slice 28: the Science.ini catalog (PURCHASE_SCIENCE).
+            // Fields verbatim; a lone "None" prerequisite token reads
+            // as no prerequisites, exactly as the file uses it. ----
+            val sciences = LinkedHashMap<String, ScienceStats>()
+            scienceDoc?.blocks("Science")?.forEach { b ->
+                val n = b.name ?: return@forEach
+                val prereqs = b.field("prerequisitesciences")
+                    ?.let { splitOnWhitespace(it) }
+                    ?.filter { !it.equals("None", ignoreCase = true) }
+                    ?: emptyList()
+                sciences[n.lowercase()] = ScienceStats(
+                    name = n,
+                    purchasePointCost =
+                        b.field("sciencepurchasepointcost")?.let { parseLeadingLong(it).toInt() } ?: 0,
+                    prerequisites = prereqs,
+                    grantable = b.field("isgrantable")?.trim()?.equals("Yes", ignoreCase = true) == true
+                )
+            }
+            if (sciences.isNotEmpty()) {
+                notes += "science catalog: ${sciences.size} sciences, " +
+                    "${sciences.values.count { it.purchasePointCost > 0 }} purchasable"
             }
 
             // ---- Production graph: Object.CommandSet -> CommandSet slots
@@ -1327,7 +1407,8 @@ class TemplateDb private constructor(
             return TemplateDb(
                 objects, weapons, armors, locomotors, cash, perBox, notes,
                 graphs.first, graphs.second, research,
-                minLowSpeed, maxLowSpeed, lowPenalty, buildSpeed, edgeDist, heightVar, supplyBorder
+                minLowSpeed, maxLowSpeed, lowPenalty, buildSpeed, edgeDist, heightVar, supplyBorder,
+                sciences, sellPct
             )
         }
 
@@ -1452,7 +1533,8 @@ class TemplateDb private constructor(
                 commandButtonDocs = buttonDocs,
                 specialPowerDoc = patch?.specialPowerDoc ?: roleDoc("Data_INI_SpecialPower.ini"),
                 objectCreationListDoc = patch?.objectCreationListDoc ?: roleDoc("Data_INI_ObjectCreationList.ini"),
-                upgradeDoc = patch?.upgradeDoc ?: roleDoc("Data_INI_Upgrade.ini")
+                upgradeDoc = patch?.upgradeDoc ?: roleDoc("Data_INI_Upgrade.ini"),
+                scienceDoc = patch?.scienceDoc ?: roleDoc("Data_INI_Science.ini")
             )
         }
 

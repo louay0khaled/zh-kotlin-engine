@@ -34,6 +34,24 @@ object W3dRenderChunks {
     const val HLOD_SUB_OBJECT = 0x0704
 }
 
+/**
+ * One vertex's skin influence, decoded from VERTEX_INFLUENCES
+ * (slice 28). The record is 8 bytes: u16 boneIdx[0], u16 boneIdx[1],
+ * u16 boneInf[0], u16 boneInf[1]. The slice-28 census over every
+ * influence mesh in the merged corpus (167 meshes, 22,298 vertices)
+ * proves the retail exports are RIGID: the second bone index is
+ * never non-zero and both influence values are always 0 — each
+ * vertex belongs wholly to [boneIndex]. No weight is invented here:
+ * the raw second index is kept for the record, and the skinning
+ * layer ([Skinner]) treats a vertex as rigid to [boneIndex], which
+ * is exactly what the data encodes.
+ */
+class VertexInfluence(
+    val boneIndex: Int,
+    /** Always 0 in the retail corpus (census-proven); kept so a future file that uses it is visible, not silently misread. */
+    val secondBoneIndex: Int
+)
+
 /** One hierarchy pivot from a HIERARCHY chunk (60-byte W3dPivotStruct). */
 data class W3dPivot(
     val name: String,
@@ -86,7 +104,9 @@ class W3dMeshGeometry(
     val headerNumVertices: Long?,
     val triangleShaderIds: IntArray? = null,
     val singleShaderIndex: Int = 0,
-    val shaders: List<W3dShader> = emptyList()
+    val shaders: List<W3dShader> = emptyList(),
+    /** Slice 28: per-vertex skin influences (VERTEX_INFLUENCES), or null when the mesh carries none. */
+    val influences: List<VertexInfluence>? = null
 ) {
     /** Canonical "CONTAINER.MESH" name, upper-cased (W3D names are case-insensitive). */
     val fullName: String get() = "$containerName.$meshName".uppercase()
@@ -159,6 +179,20 @@ class W3dModel(
     val pivotOfMesh: Map<String, Int>,
     /** Meshes attached through SKIN_NODEs: their vertices are already in root space. */
     val skinMeshes: Set<String>,
+    /**
+     * Slice 28: the hierarchy's PIVOT_FIXUPS matrices (one per
+     * pivot, stored column-major 3x4, expanded to [Mat4]) — the
+     * authored per-bone CORRECTIONS the skinning layer composes
+     * with posed bone worlds (skin vertices are stored bone-local;
+     * see Skinner). They are ~identity in the measured corpus
+     * (14/16 records of AIRNGR_SKL are the identity to float
+     * epsilon), NOT bind-world inverses. Present in EVERY
+     * hierarchy file of the merged corpus (6,477/6,477, size
+     * always pivots x 48 bytes); null only for hand-built
+     * fixtures that never had the chunk, in which case [Skinner]
+     * uses the identity correction.
+     */
+    val pivotFixups: List<Mat4>? = null,
     val hasHlod: Boolean,
     val hasHModel: Boolean,
     val animationChunks: Int,
@@ -437,6 +471,7 @@ object W3dGeometryExtractor {
         val file = W3dFile.parse(bytes)
         val meshes = mutableListOf<W3dMeshGeometry>()
         var pivots: List<W3dPivot> = emptyList()
+        var pivotFixups: List<Mat4>? = null
         var hierarchyName: String? = null
         val pivotOfMesh = mutableMapOf<String, Int>()
         val skinMeshes = mutableSetOf<String>()
@@ -448,9 +483,10 @@ object W3dGeometryExtractor {
             when (top.type) {
                 W3dChunkTypes.MESH -> meshes += extractMesh(top)
                 W3dChunkTypes.HIERARCHY -> {
-                    val (name, ps) = extractHierarchy(top)
+                    val (name, ps, fixups) = extractHierarchy(top)
                     hierarchyName = name
                     pivots = ps
+                    pivotFixups = fixups
                 }
                 W3dRenderChunks.HLOD -> {
                     hasHlod = true
@@ -482,6 +518,7 @@ object W3dGeometryExtractor {
             hierarchyName = hierarchyName,
             pivotOfMesh = pivotOfMesh,
             skinMeshes = skinMeshes,
+            pivotFixups = pivotFixups,
             hasHlod = hasHlod,
             hasHModel = hasHModel,
             animationChunks = anim,
@@ -597,6 +634,28 @@ object W3dGeometryExtractor {
             }
         }
 
+        // ---- skin influences (slice 28): 8-byte records, one per
+        // vertex — u16 boneIdx[0], u16 boneIdx[1], u16 boneInf[0],
+        // u16 boneInf[1]. The census (167 meshes, 22,298 vertices)
+        // found the stride is ALWAYS 8 and the second index + both
+        // influence values are always 0 in retail exports; a chunk
+        // whose size is not exactly vertexCount x 8 is not guessed
+        // at — the mesh reports no influences and stays rigid.
+        val influences = mesh.child(W3dChunkTypes.VERTEX_INFLUENCES)?.let { chunk ->
+            val vc = positions.size / 3
+            if (vc == 0 || chunk.dataSize != vc * INFLUENCE_BYTES) {
+                null
+            } else {
+                val r = chunk.payloadReader()
+                val raw = r.bytes(chunk.dataSize)
+                fun u16(off: Int) = (raw[off].toInt() and 0xFF) or ((raw[off + 1].toInt() and 0xFF) shl 8)
+                (0 until vc).map { v ->
+                    val o = v * INFLUENCE_BYTES
+                    VertexInfluence(boneIndex = u16(o), secondBoneIndex = u16(o + 2))
+                }
+            }
+        }
+
         return W3dMeshGeometry(
             meshName = header?.meshName ?: "",
             containerName = header?.containerName ?: "",
@@ -612,7 +671,8 @@ object W3dGeometryExtractor {
             headerNumVertices = header?.numVertices,
             triangleShaderIds = triangleShaderIds,
             singleShaderIndex = singleShaderIndex,
-            shaders = shaders
+            shaders = shaders,
+            influences = influences
         )
     }
 
@@ -625,7 +685,7 @@ object W3dGeometryExtractor {
     }
 
     /** HIERARCHY_HEADER is 36 bytes: u32 version, char[16] name, u32 pivot count, vec3 center. */
-    private fun extractHierarchy(hier: W3dChunk): Pair<String?, List<W3dPivot>> {
+    private fun extractHierarchy(hier: W3dChunk): Triple<String?, List<W3dPivot>, List<Mat4>?> {
         var name: String? = null
         var declaredCount = -1
         hier.child(W3dChunkTypes.HIERARCHY_HEADER)?.let {
@@ -634,7 +694,7 @@ object W3dGeometryExtractor {
             name = r.fixedName(16)
             declaredCount = r.u32le().toInt()
         }
-        val pivotsChunk = hier.child(W3dChunkTypes.PIVOTS) ?: return name to emptyList()
+        val pivotsChunk = hier.child(W3dChunkTypes.PIVOTS) ?: return Triple(name, emptyList(), null)
         val count = if (declaredCount > 0) declaredCount else pivotsChunk.dataSize / PIVOT_BYTES
         if (count * PIVOT_BYTES > pivotsChunk.dataSize) {
             throw FormatException(
@@ -652,7 +712,34 @@ object W3dGeometryExtractor {
             val q = Quat(r.f32le(), r.f32le(), r.f32le(), r.f32le())
             out += W3dPivot(pivotName, parent, t, e, q)
         }
-        return name to out
+        // PIVOT_FIXUPS: one 3x4 matrix per pivot (48 bytes each; the
+        // census found the chunk in every hierarchy file, always
+        // exactly pivots x 48 bytes). The floats are stored
+        // COLUMN-major (three basis columns, then the translation
+        // column) — proven on AIRNGR_SKL, whose root fixup must be
+        // the identity: read row-major it comes out as three
+        // [1 0 0 0] rows, read column-major it is exactly I.
+        // Expanded here to Mat4's row-major layout with a
+        // [0 0 0 1] bottom row.
+        val fixups = hier.child(W3dChunkTypes.PIVOT_FIXUPS)?.let { chunk ->
+            if (chunk.dataSize < count * FIXUP_BYTES) {
+                null
+            } else {
+                val fr = chunk.payloadReader()
+                (0 until count).map {
+                    val v = FloatArray(12) { fr.f32le() }
+                    Mat4(
+                        floatArrayOf(
+                            v[0], v[3], v[6], v[9],
+                            v[1], v[4], v[7], v[10],
+                            v[2], v[5], v[8], v[11],
+                            0f, 0f, 0f, 1f
+                        )
+                    )
+                }
+            }
+        }
+        return Triple(name, out, fixups)
     }
 
     /**
@@ -694,6 +781,12 @@ object W3dGeometryExtractor {
 
     /** W3dPivotStruct: char[16] + u32 + vec3 + vec3 + quat(4 x f32) = 60 bytes. */
     private const val PIVOT_BYTES = 60
+
+    /** One PIVOT_FIXUPS entry: a row-major 3x4 matrix = 48 bytes. */
+    private const val FIXUP_BYTES = 48
+
+    /** One VERTEX_INFLUENCES record: 2 x u16 bone indices + 2 x u16 influence values = 8 bytes. */
+    private const val INFLUENCE_BYTES = 8
 
     /** W3dShaderStruct size in the SHADERS chunk (16 bytes, census-verified). */
     private const val SHADER_BYTES = 16

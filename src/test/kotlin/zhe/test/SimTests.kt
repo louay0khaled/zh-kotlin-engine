@@ -62,6 +62,54 @@ fun testSim() {
     testAiEconomyReplacement()
     testAiWaveAndDefense()
     testAiElimination()
+    testSimGuard()
+}
+
+/**
+ * Slice 28: the guard stance at kernel level, hermetically (a
+ * session world always has bases inside a guard's VisionRange
+ * radius, so chase-and-engage is proven here where the only enemy
+ * is the intruder). Weapon range 100 < vision 150: an intruder at
+ * 140 from the anchor is seen and inside the guarded area but out
+ * of weapon range — the guarder must close ~40 units, then fire,
+ * and keep the stance. An enemy beyond the guard radius is not
+ * engaged at all.
+ */
+private fun testSimGuard() {
+    val sim = Simulation()
+    val p1 = sim.addPlayer("P1", "Test", 0, 0, 0)
+    val p2 = sim.addPlayer("P2", "Test", 0, 0, 0)
+    val gun = simWeapon(damageMilli = 10_000, delayTicks = 30, rangeMilli = 100_000)
+    val guarder = sim.spawn(simTank("Guarder", 400_000, gun, ArmorStats.NONE), p1.id, 0, 0)
+    val foe = sim.spawn(simTank("Foe", 400_000, null, ArmorStats.NONE), p2.id, 140_000, 0)
+    guarder.order = Order.GuardTo(0, 0)
+    sim.run(200)
+    Check.isTrue("sim.guard.chased", guarder.xMilli > 20_000)
+    Check.isTrue("sim.guard.enemyHurt", foe.healthMilli < 400_000)
+    Check.isTrue("sim.guard.stanceKept", guarder.order is Order.GuardTo)
+
+    // Beyond the guard radius (= vision, 150): never engaged.
+    val sim2 = Simulation()
+    val q1 = sim2.addPlayer("P1", "Test", 0, 0, 0)
+    val q2 = sim2.addPlayer("P2", "Test", 0, 0, 0)
+    val g2 = sim2.spawn(simTank("Guarder", 400_000, gun, ArmorStats.NONE), q1.id, 0, 0)
+    val far = sim2.spawn(simTank("Far", 400_000, null, ArmorStats.NONE), q2.id, 200_000, 0)
+    g2.order = Order.GuardTo(0, 0)
+    sim2.run(100)
+    Check.eq("sim.guard.farHeldX", 0L, g2.xMilli)
+    Check.eq("sim.guard.farUnhurt", 400_000L, far.healthMilli)
+
+    // No pursuit: holds its post exactly even with a foe inside
+    // the guarded area but out of weapon range.
+    val sim3 = Simulation()
+    val r1p = sim3.addPlayer("P1", "Test", 0, 0, 0)
+    val r2p = sim3.addPlayer("P2", "Test", 0, 0, 0)
+    val g3 = sim3.spawn(simTank("Guarder", 400_000, gun, ArmorStats.NONE), r1p.id, 0, 0)
+    sim3.spawn(simTank("Foe", 400_000, null, ArmorStats.NONE), r2p.id, 140_000, 0)
+    g3.order = Order.GuardTo(0, 0, pursue = false)
+    sim3.run(100)
+    Check.eq("sim.guard.noPursuitHeldX", 0L, g3.xMilli)
+    Check.eq("sim.guard.noPursuitHeldY", 0L, g3.yMilli)
 }
 
 private fun simStructure(

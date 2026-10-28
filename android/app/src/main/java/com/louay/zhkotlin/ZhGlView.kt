@@ -28,8 +28,11 @@ import kotlin.math.tan
  * world-space corners (xyz each) in bottom-left, bottom-right,
  * top-right, top-left order; the renderer pairs them with UVs
  * (0,0) (1,0) (1,1) (0,1). Color/alpha are the particle's sampled
- * keyframe values at its current age; [additive] selects the blend
- * bucket (the template's ADDITIVE shader family).
+ * keyframe values at its current age, as 0..1 GL floats — the
+ * provider normalizes the engine's authored 0..255 color scale
+ * by 255 when building quads (slice 28 integration fix);
+ * [additive] selects the blend bucket (the template's ADDITIVE
+ * shader family).
  */
 class ParticleQuad(
     val texture: RenderTexture?,
@@ -958,6 +961,12 @@ class ZhRenderer : GLSurfaceView.Renderer {
             8, 3, GLES30.GL_FLOAT, false, stride, InstanceBatchPlanner.TINT_OFFSET * 4
         )
         GLES30.glVertexAttribDivisor(8, 1)
+        // Slice 28: per-instance tread-scroll offset (location 10).
+        GLES30.glEnableVertexAttribArray(10)
+        GLES30.glVertexAttribPointer(
+            10, 1, GLES30.GL_FLOAT, false, stride, InstanceBatchPlanner.TREAD_OFFSET * 4
+        )
+        GLES30.glVertexAttribDivisor(10, 1)
     }
 
     private fun directFloatBuffer(data: FloatArray): FloatBuffer {
@@ -972,9 +981,9 @@ class ZhRenderer : GLSurfaceView.Renderer {
         ByteBuffer.allocateDirect(floats * 4)
             .order(ByteOrder.nativeOrder()).asFloatBuffer()
 
-    /** Interleaved vertex layout: pos(3) normal(3) uv(2) colorRGB(3) = 11 floats. */
+    /** Interleaved vertex layout: pos(3) normal(3) uv(2) colorRGB(3) treadFlag(1) = 12 floats. */
     private fun interleave(tris: List<RenderTri>): FloatBuffer {
-        val buf = ByteBuffer.allocateDirect(tris.size * 3 * 11 * 4)
+        val buf = ByteBuffer.allocateDirect(tris.size * 3 * 12 * 4)
             .order(ByteOrder.nativeOrder()).asFloatBuffer()
         // Phase 0 hot-path fix: the per-vertex writes are unrolled —
         // the old body allocated two 3-element arrays (arrayOf of the
@@ -987,25 +996,26 @@ class ZhRenderer : GLSurfaceView.Renderer {
             val r = ((color shr 16) and 0xFF) / 255f
             val g = ((color shr 8) and 0xFF) / 255f
             val b = (color and 0xFF) / 255f
+            val treadFlag = if (t.tread) 1f else 0f
             buf.put(t.p0.x); buf.put(t.p0.y); buf.put(t.p0.z)
             buf.put(t.n0.x); buf.put(t.n0.y); buf.put(t.n0.z)
             if (textured) { buf.put(uv[0]); buf.put(uv[1]) } else { buf.put(0f); buf.put(0f) }
-            buf.put(r); buf.put(g); buf.put(b)
+            buf.put(r); buf.put(g); buf.put(b); buf.put(treadFlag)
             buf.put(t.p1.x); buf.put(t.p1.y); buf.put(t.p1.z)
             buf.put(t.n1.x); buf.put(t.n1.y); buf.put(t.n1.z)
             if (textured) { buf.put(uv[2]); buf.put(uv[3]) } else { buf.put(0f); buf.put(0f) }
-            buf.put(r); buf.put(g); buf.put(b)
+            buf.put(r); buf.put(g); buf.put(b); buf.put(treadFlag)
             buf.put(t.p2.x); buf.put(t.p2.y); buf.put(t.p2.z)
             buf.put(t.n2.x); buf.put(t.n2.y); buf.put(t.n2.z)
             if (textured) { buf.put(uv[4]); buf.put(uv[5]) } else { buf.put(0f); buf.put(0f) }
-            buf.put(r); buf.put(g); buf.put(b)
+            buf.put(r); buf.put(g); buf.put(b); buf.put(treadFlag)
         }
         buf.flip()
         return buf
     }
 
     private fun setupAttribs() {
-        val stride = 11 * 4
+        val stride = 12 * 4
         GLES30.glEnableVertexAttribArray(0)
         GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, stride, 0)
         GLES30.glEnableVertexAttribArray(1)
@@ -1014,6 +1024,11 @@ class ZhRenderer : GLSurfaceView.Renderer {
         GLES30.glVertexAttribPointer(2, 2, GLES30.GL_FLOAT, false, stride, 6 * 4)
         GLES30.glEnableVertexAttribArray(3)
         GLES30.glVertexAttribPointer(3, 3, GLES30.GL_FLOAT, false, stride, 8 * 4)
+        // Slice 28: per-vertex tread flag (location 9). Only the
+        // instanced program declares it; for the static program the
+        // enabled array is simply never consumed.
+        GLES30.glEnableVertexAttribArray(9)
+        GLES30.glVertexAttribPointer(9, 1, GLES30.GL_FLOAT, false, stride, 11 * 4)
     }
 
     /**
@@ -1181,13 +1196,21 @@ class ZhRenderer : GLSurfaceView.Renderer {
             layout(location = 3) in vec3 aColor;
             layout(location = 4) in mat4 aModel;
             layout(location = 8) in vec3 aTint;
+            layout(location = 9) in float aTread;
+            layout(location = 10) in float aTreadScroll;
             uniform mat4 uMvp;
             out vec3 vNormal;
             out vec2 vUv;
             out vec3 vColor;
             void main() {
                 vNormal = mat3(aModel) * aNormal;
-                vUv = aUv;
+                // Slice 28: tread scroll — the per-instance offset
+                // shifts U only on tread-flagged vertices (the belt
+                // surface, identified per-triangle from its authored
+                // tread texture at geometry build). The tread strip
+                // wraps along U (up to 5.7 repeats measured), and the
+                // texture is bound with REPEAT wrapping.
+                vUv = vec2(aUv.x + aTreadScroll * aTread, aUv.y);
                 vColor = aColor * aTint;
                 gl_Position = uMvp * aModel * vec4(aPos, 1.0);
             }
