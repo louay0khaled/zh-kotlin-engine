@@ -1099,7 +1099,10 @@ object EngineLoader {
         aiKit: zhe.game.FactionKit,
         log: (String) -> Unit
     ): LoadResult {
-        val display = mapEntryName.removeSuffix(".map").removeSuffix(".MAP")
+        // The caller passes the census entry name, a full archive path
+        // ("Maps\Alpine Assault\Alpine Assault.map"); the display name
+        // is its basename without the suffix ("Alpine Assault").
+        val display = basename(mapEntryName).removeSuffix(".map").removeSuffix(".MAP")
         return loadMatchInternal(
             source, cacheDir, log,
             mapEntryName = mapEntryName,
@@ -1200,8 +1203,18 @@ object EngineLoader {
             )
 
             step = "parse map"
+            // Callers pass the map in two forms: loadMatch passes a bare
+            // basename ("Tournament Tundra.map"), loadSkirmish passes the
+            // census entry name, a full archive path
+            // ("Maps\Alpine Assault\Alpine Assault.map"). Match the full
+            // entry name first (exact, unambiguous), then fall back to a
+            // basename comparison — comparing a basename against a full
+            // path can never be equal, which is exactly how every
+            // skirmish load used to fail here (device report, build 61).
             val mapEntry = maps!!.entries.firstOrNull {
-                basename(it.name).equals(mapEntryName, ignoreCase = true)
+                it.name.equals(mapEntryName, ignoreCase = true)
+            } ?: maps.entries.firstOrNull {
+                basename(it.name).equals(basename(mapEntryName), ignoreCase = true)
             } ?: throw IllegalStateException("'$mapEntryName' entry not found in MapsZH.big")
             val map = timed(log, "parse map") { ZhMap.parse(maps!!.extract(mapEntry)) }
             // The map is parsed; the 40 MB archive index can go
