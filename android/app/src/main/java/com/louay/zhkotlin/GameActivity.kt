@@ -819,9 +819,6 @@ class GameActivity : Activity(), GameInputListener {
     private val dyingEntries = ArrayList<DyingEntry>()
     private val dyingLock = Any()
 
-    /** Slice 28: quantized skinned render-data cache — (template|anim|frame) -> model-space tris. */
-    private val skinRenderCache = HashMap<String, ModelRenderData>()
-
     private val animStates = HashMap<Int, EntityAnim>()
 
     /** Phase 0 hot-path fix: the alive-id scratch set, reused across plan rebuilds (GL thread only). */
@@ -907,11 +904,34 @@ class GameActivity : Activity(), GameInputListener {
                 poses += UnitPose(csKey, wp, ev.facingRad, partMatrix = scaleMat, treadScrollUv = tread)
                 continue
             }
-            // Slice 28: skinned templates (infantry) are drawn by
-            // the skinned path in the overlay builder, posed by
-            // their condition-state animations — never as a
-            // bind-pose instanced unit.
-            if (bundle.skinAssetsFor(ev.templateName) != null) continue
+            // Slice 28: skinned templates (infantry) are posed by
+            // their condition-state animations — never drawn as
+            // bind-pose instanced units.
+            // Slice 30 (D8): the pose itself is now the instanced
+            // geometry — one UnitPose per entity under a
+            // "skin:<template>|<anim>|<frame>|<loop>" key the bundle
+            // resolves to the posed render data (uploaded once per
+            // pose, LRU-evicted in the GL layer). The pre-fix path
+            // rebuilt + re-uploaded every skinned triangle on every
+            // snapshot (~22 KB per infantry per frame — the bulk of
+            // the audit's 328-393 KB/frame).
+            val skinAssets = bundle.skinAssetsFor(ev.templateName)
+            if (skinAssets != null) {
+                anyRigged = true // poses advance between snapshots
+                val fx = bundle.fxAssets
+                if (fx != null) {
+                    val st = skinStates.getOrPut(ev.id) { SkinState() }
+                    val pose = skinPoseFor(ev, snap, st, skinAssets, fx.conditionStates, elapsedSec)
+                    if (pose != null) {
+                        val (anim, frame, loop) = pose
+                        poses += UnitPose(
+                            skinGeometryKey(ev.templateName, anim.name, frame.toInt(), loop),
+                            wp, ev.facingRad
+                        )
+                    }
+                }
+                continue
+            }
             val rig = bundle.rigFor(ev.templateName)
             val model = if (rig != null && rig.hasArticulation) bundle.model3dFor(ev.templateName) else null
             if (rig == null || model == null || !rig.hasArticulation) {
@@ -944,7 +964,32 @@ class GameActivity : Activity(), GameInputListener {
                 poses += UnitPose(rig.partKey(ev.templateName, part.pivotIndex), wp, ev.facingRad, partMatrix = composed, treadScrollUv = tread)
             }
         }
-        if (snap !== planCacheFor) animStates.keys.retainAll(aliveIds)
+        if (snap !== planCacheFor) {
+            animStates.keys.retainAll(aliveIds)
+            skinStates.keys.retainAll(aliveIds)
+        }
+        // Slice 30 (D8): dying skinned entries ride the same plan —
+        // the DYING clip plays once under its own pose keys, holds
+        // the final frame, then the entry is let go (the slice-28
+        // overlay behaviour, moved with the poses).
+        synchronized(dyingLock) {
+            val it = dyingEntries.iterator()
+            while (it.hasNext()) {
+                val entry = it.next()
+                if (bundle.skinAssetsFor(entry.templateName) == null) { it.remove(); continue }
+                val rate = if (entry.anim.frameRate > 0) entry.anim.frameRate else 30
+                val frame = ((elapsedSec - entry.startSec) * rate).toFloat()
+                if (frame >= entry.anim.numFrames + DYING_HOLD_FRAMES) {
+                    it.remove()
+                    continue
+                }
+                val frameInt = min(frame, (entry.anim.numFrames - 1).toFloat()).toInt()
+                poses += UnitPose(
+                    skinGeometryKey(entry.templateName, entry.anim.name, frameInt, false),
+                    entry.pos, entry.facing
+                )
+            }
+        }
         planHasRigged = anyRigged
         val plan = InstanceBatchPlanner.plan(poses)
         planCacheFor = snap
@@ -1134,6 +1179,22 @@ class GameActivity : Activity(), GameInputListener {
         for (ev in snap.entities) {
             if (ev.ownerId < 0) continue // neutral map statics are part of the static board
             val wp = worldPosOf(ev)
+            // Slice 30 (D7): a blob shadow under every entity that
+            // has a model — radius from the model's own bounds,
+            // riding just above the ground (below the selection
+            // disc's +0.4). No shadow pass exists in the engine;
+            // this is the honest first step (see ShadowBlob).
+            val modelData = bundle.modelFor(ev.templateName)
+            if (modelData != null) {
+                val extent = max(
+                    modelData.boundsMax.x - modelData.boundsMin.x,
+                    modelData.boundsMax.y - modelData.boundsMin.y
+                ) / 2f
+                if (extent > 0.5f) {
+                    val groundZ = bundle.heightfield.heightAtWorld(wp.x, wp.y)
+                    out += zhe.render3d.ShadowBlob.tris(wp.x, wp.y, groundZ + 0.25f, extent * 1.05f)
+                }
+            }
             if (ev.id in sel) {
                 val own = ev.ownerId == snap.human.id
                 out += selectionDisc(wp, ev.radiusMilli / 1000f + 3f, if (own) 0xFF2ECC40.toInt() else 0xFFE83838.toInt())
@@ -1173,86 +1234,19 @@ class GameActivity : Activity(), GameInputListener {
             out += flatTri(a, b, c, color)
             out += flatTri(a, c, d, color)
         }
-        // Slice 28: skinned units + dying poses ride the same soup
-        // (they are per-frame vertex work; the instanced path stays
-        // for rigid templates).
-        out += buildSkinnedTris(snap)
+        // Slice 30 (D8): skinned units no longer ride this soup —
+        // their poses are instanced geometry in the unit plan (see
+        // buildUnitPlan). The soup keeps only discs, bars, the
+        // placement ghost and blob shadows.
         overlayCacheFor = snap
         overlayCache = out
         return out
     }
 
-    /**
-     * Slice 28: pose + triangles for every skinned entity of the
-     * snapshot, plus the dying entries the kernel has already
-     * removed. Model-space render data is cached per
-     * (template, animation, integer frame); the per-entity cost is
-     * one transformTris over ~150 triangles.
-     */
-    private fun buildSkinnedTris(snap: GameSession.GameSnapshot): List<RenderTri> {
-        val assets0 = bundle.fxAssets ?: return emptyList()
-        val nowSec = (System.nanoTime() - matchStartNanos) / 1e9
-        val out = ArrayList<RenderTri>()
-        val aliveIds = HashSet<Int>()
-        for (ev in snap.entities) {
-            if (ev.ownerId < 0) continue
-            val assets = bundle.skinAssetsFor(ev.templateName) ?: continue
-            aliveIds += ev.id
-            val st = skinStates.getOrPut(ev.id) { SkinState() }
-            val (anim, frame, loop) = skinPoseFor(ev, snap, st, assets, assets0.conditionStates, nowSec)
-                ?: continue
-            val data = skinnedRenderData(ev.templateName, assets, anim, frame, loop) ?: continue
-            val wp = worldPosOf(ev)
-            val m = Mat4.translation(wp) * Mat4.rotationZ(ev.facingRad)
-            out += transformTris(data.trisModelSpace, m)
-        }
-        skinStates.keys.retainAll(aliveIds)
-        // Dying entries: play the DYING clip once, hold the final
-        // frame for DYING_HOLD_FRAMES more, then let the body go.
-        synchronized(dyingLock) {
-            val it = dyingEntries.iterator()
-            while (it.hasNext()) {
-                val entry = it.next()
-                val assets = bundle.skinAssetsFor(entry.templateName)
-                if (assets == null) { it.remove(); continue }
-                val rate = if (entry.anim.frameRate > 0) entry.anim.frameRate else 30
-                val frame = ((nowSec - entry.startSec) * rate).toFloat()
-                if (frame >= entry.anim.numFrames + DYING_HOLD_FRAMES) {
-                    it.remove()
-                    continue
-                }
-                val data = skinnedRenderData(
-                    entry.templateName, assets, entry.anim,
-                    min(frame, (entry.anim.numFrames - 1).toFloat()), loop = false
-                ) ?: continue
-                val m = Mat4.translation(entry.pos) * Mat4.rotationZ(entry.facing)
-                out += transformTris(data.trisModelSpace, m)
-            }
-        }
-        return out
-    }
-
-    /** Slice 28: cached model-space render data for one skinned pose (quantized to whole frames). */
-    private fun skinnedRenderData(
-        templateName: String,
-        assets: SkinAssets,
-        anim: W3dAnimation,
-        frame: Float,
-        loop: Boolean
-    ): ModelRenderData? {
-        val frameInt = frame.toInt()
-        val key = "$templateName|${anim.name.lowercase()}|$frameInt|$loop"
-        skinRenderCache[key]?.let { return it }
-        if (skinRenderCache.size > 512) skinRenderCache.clear()
-        val placed = Skinner.placedMeshesSkinned(assets.model, anim, frameInt.toFloat(), loop)
-        val data = buildModelRenderData(
-            assets.model, assets.libraries, assets.treeTextureName,
-            placedOverride = placed
-        )
-        if (data.completeMeshCount == 0) return null
-        skinRenderCache[key] = data
-        return data
-    }
+    // Slice 30 (D8): buildSkinnedTris + skinnedRenderData were
+    // removed — posed skinned geometry is resolved by the bundle
+    // (GameBundle.geometryFor "skin:" keys) and instanced through
+    // the unit plan. skinPoseFor below still chooses the clips.
 
     /**
      * Slice 28: the presentation clip choice for one skinned unit,
@@ -1722,13 +1716,33 @@ class GameActivity : Activity(), GameInputListener {
             } else {
                 -1
             }
+            // Slice 30 (D3): the bar shows CSF display labels and
+            // Object-block cameo art — never raw template names.
+            // Queue art falls back to the producer page's build
+            // button for the same product when the Object corpus
+            // does not name the item itself.
+            val primaryName = primary?.templateName ?: ""
+            val queueArt = queue.map { entry ->
+                val byButton = buttons.values.firstOrNull {
+                    it.def.objectName?.equals(entry.templateName, ignoreCase = true) == true
+                }
+                ControlBarView.QueueArt(
+                    label = assets.displayLabel(entry.templateName)
+                        ?: byButton?.label
+                        ?: entry.templateName,
+                    imageName = assets.cameoImageName(entry.templateName),
+                    image = byButton?.image
+                )
+            }
             bar.setData(
                 buttons = buttons,
                 queue = queue,
                 money = "$" + snap.human.cash,
                 power = "${snap.human.powerProduced}/${snap.human.powerUsed}",
-                primary = primary?.templateName ?: "",
-                armed = armedSlot
+                primary = assets.displayLabel(primaryName) ?: primaryName,
+                armed = armedSlot,
+                primaryImage = assets.cameoImageName(primaryName),
+                queueArt = queueArt
             )
             }
         }
@@ -2083,7 +2097,12 @@ class GameActivity : Activity(), GameInputListener {
             return
         }
         val secs = snap.tick / snap.ticksPerSecond
-        val time = "%d:%02d".format(secs / 60, secs % 60)
+        // Slice 30 (D4): pin Locale.US like every other HUD format in
+        // this file — the default locale localized the digits on an
+        // Arabic device (Arabic-Indic digits, RTL-flipped order in
+        // the screenshots). String.format without a locale is the
+        // bug; Int.toString elsewhere was never affected.
+        val time = String.format(java.util.Locale.US, "%d:%02d", secs / 60, secs % 60)
         // Slice 17: the human side's power balance; the low-power
         // warning blinks on a one-second cadence.
         val power = "⚡${snap.human.powerProduced}/${snap.human.powerUsed}" +

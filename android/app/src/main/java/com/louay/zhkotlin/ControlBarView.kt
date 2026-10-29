@@ -59,8 +59,23 @@ class ControlBarView(
     @Volatile
     private var primaryText: String = ""
 
+    /** Slice 30 (D3): the primary's Object-block ButtonImage name, when it has one. */
+    @Volatile
+    private var primaryImageName: String? = null
+
+    /** Slice 30 (D3): per-queue-slot display art, parallel to [queueEntries]. */
+    @Volatile
+    private var queueArt: List<QueueArt> = emptyList()
+
     @Volatile
     private var armedSlot: Int = -1
+
+    /** Slice 30 (D3): what a queue slot shows — a CSF label and/or a cameo image. */
+    data class QueueArt(
+        val label: String,
+        val imageName: String? = null,
+        val image: GuiImageResolution? = null
+    )
 
     private val bitmapCache = HashMap<String, Bitmap?>()
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
@@ -74,7 +89,9 @@ class ControlBarView(
         money: String,
         power: String,
         primary: String,
-        armed: Int
+        armed: Int,
+        primaryImage: String? = null,
+        queueArt: List<QueueArt> = emptyList()
     ) {
         pageButtons = buttons
         queueEntries = queue
@@ -82,6 +99,8 @@ class ControlBarView(
         powerText = power
         primaryText = primary
         armedSlot = armed
+        primaryImageName = primaryImage
+        this.queueArt = queueArt
         post { invalidate() }
     }
 
@@ -130,6 +149,7 @@ class ControlBarView(
             if (c.type == zhe.gui.GuiWindowType.STATICTEXT) continue
             val dst = rectOf(r)
             for (layer in c.layersEnabled) drawLayer(canvas, dst, layer)
+            drawSchemeArt(canvas, name, dst)
         }
         // Command slots with the current page's buttons.
         for (slot in 1..ControlBarModel.COMMAND_SLOT_COUNT) {
@@ -159,13 +179,28 @@ class ControlBarView(
             }
         }
         // Queue slots: one filled cell per queued item, with the
-        // head item's progress as a bottom bar.
+        // head item's progress as a bottom bar. Slice 30 (D3): the
+        // cell shows the item's cameo art when the data resolves it,
+        // else its CSF label — never a truncated raw template name
+        // (the pre-fix takeLast(9)).
         for ((i, slotControl) in model.queueSlots.withIndex()) {
             val r = slotControl.rect ?: continue
             val dst = rectOf(r)
             for (layer in slotControl.layersEnabled) drawLayer(canvas, dst, layer)
             val entry = queueEntries.getOrNull(i) ?: continue
-            drawSlotLabel(canvas, dst, entry.templateName.takeLast(9))
+            val art = queueArt.getOrNull(i)
+            val icon = art?.image?.let { bitmapFor(it) }
+                ?: art?.imageName?.let { name -> assets.resolutionOf(name)?.let { bitmapFor(it) } }
+            if (icon != null) {
+                val inset = dst.width() * 0.08f
+                val iconDst = RectF(
+                    dst.left + inset, dst.top + inset,
+                    dst.right - inset, dst.bottom - inset
+                )
+                canvas.drawBitmap(icon, null, iconDst, bitmapPaint)
+            } else if (art != null && art.label.isNotEmpty()) {
+                drawSlotLabel(canvas, dst, art.label)
+            }
             if (entry.totalTicks > 0) {
                 val frac = 1f - entry.remainingTicks.toFloat() / entry.totalTicks.toFloat()
                 fillPaint.color = Color.argb(220, 64, 200, 120)
@@ -176,13 +211,27 @@ class ControlBarView(
                 )
             }
         }
-        // Cameo window: the primary's name (portrait art comes from
-        // the cameo texture family the local archives lack — the
-        // name is the game's own template identity, never a fake image).
+        // Cameo window: retail shows the production queue INSTEAD of
+        // the cameo when the selected structure is producing, so the
+        // cameo draws only when the queue is empty. Slice 30 (D3):
+        // the primary's own ButtonImage art when the data resolves
+        // it (some cameo atlas pages are absent from the local
+        // archives — measured), else its CSF display label fitted
+        // into the window — never the raw template name, never
+        // clipped mid-word.
         val cameo = model.cameoWindow?.rect
-        if (cameo != null && primaryText.isNotEmpty()) {
+        if (cameo != null && queueEntries.isEmpty() &&
+            (primaryText.isNotEmpty() || primaryImageName != null)
+        ) {
             val dst = rectOf(cameo)
-            drawCenteredText(canvas, dst, primaryText, dst.height() * 0.16f)
+            val icon = primaryImageName?.let { name ->
+                assets.resolutionOf(name)?.let { bitmapFor(it) }
+            }
+            if (icon != null) {
+                canvas.drawBitmap(icon, null, dst, bitmapPaint)
+            } else if (primaryText.isNotEmpty()) {
+                drawCenteredText(canvas, dst, primaryText, dst.height() * 0.16f)
+            }
         }
         // Money + power in the bar's own display windows.
         val moneyRect = model.control("MoneyDisplay")?.rect
@@ -205,10 +254,33 @@ class ControlBarView(
             bitmapPaint.alpha = 255
             return
         }
-        if (layer.color.a > 0) {
-            fillPaint.color = Color.argb(layer.color.a, layer.color.r, layer.color.g, layer.color.b)
-            canvas.drawRect(dst, fillPaint)
-        }
+        // Slice 30 (D3): a NoImage layer paints NOTHING in the bar.
+        // The ControlBar .wnd's draw-data colors are editor
+        // placeholders (opaque red/blue/white per state entry);
+        // painting them stacked — the pre-fix behaviour — buried the
+        // whole strip under white fills (370 of 882 enabled layers
+        // are color-only, the last of them white). Retail draws
+        // these windows through the scheme art + command icons,
+        // which is what the rest of this view does. (The menu view
+        // keeps the format's color fallback: menu windows carry
+        // real draw images, so it fires only where authored.)
+    }
+
+    /**
+     * Slice 30 (D3): the scheme's own art for the bar's named
+     * controls — the faction logo in the RightHUD window and the
+     * Enable-state images of the options / idle-worker / buddy /
+     * beacon / general buttons. All resolve through the same
+     * MappedImage chain as everything else; a name the data does
+     * not resolve simply draws nothing.
+     */
+    private fun drawSchemeArt(canvas: Canvas, controlName: String, dst: RectF) {
+        val field = SCHEME_ART_FIELDS[controlName] ?: return
+        val scheme = model.scheme ?: return
+        val imageName = scheme.imageField(field) ?: return
+        val res = assets.resolutionOf(imageName) ?: return
+        val bmp = bitmapFor(res) ?: return
+        canvas.drawBitmap(bmp, null, dst, bitmapPaint)
     }
 
     private fun drawSlotLabel(canvas: Canvas, dst: RectF, label: String) {
@@ -240,7 +312,15 @@ class ControlBarView(
 
     private fun drawCenteredText(canvas: Canvas, dst: RectF, text: String, size: Float) {
         textPaint.textAlign = Paint.Align.CENTER
-        textPaint.textSize = size
+        // Slice 30 (D3): shrink to fit — the pre-fix fixed size let a
+        // long label overflow the window and clip mid-word.
+        var s = size
+        textPaint.textSize = s
+        val maxW = dst.width() * 0.94f
+        while (s > 4f && textPaint.measureText(text) > maxW) {
+            s *= 0.9f
+            textPaint.textSize = s
+        }
         val fm = textPaint.fontMetrics
         val y = dst.centerY() - (fm.ascent + fm.descent) / 2f
         canvas.drawText(text, dst.centerX(), y, textPaint)
@@ -314,5 +394,20 @@ class ControlBarView(
         /** The bar's windows occupy design y 435..600 of the 800x600 surface. */
         const val STRIP_TOP = 435
         const val STRIP_BOTTOM = 600
+
+        /**
+         * Slice 30 (D3): ControlBar.wnd control name -> the
+         * ControlBarScheme field carrying its Enable-state art.
+         * Field names are the scheme INI's own (see
+         * Data_INI_ControlBarScheme.ini, e.g. America8x6).
+         */
+        val SCHEME_ART_FIELDS = mapOf(
+            "RightHUD" to "RightHUDImage",
+            "ButtonOptions" to "OptionsButtonEnable",
+            "ButtonIdleWorker" to "IdleWorkerButtonEnable",
+            "PopupCommunicator" to "BuddyButtonEnable",
+            "ButtonPlaceBeacon" to "BeaconButtonEnable",
+            "ButtonGeneral" to "GeneralButtonEnable"
+        )
     }
 }

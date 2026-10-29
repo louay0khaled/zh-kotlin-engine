@@ -130,18 +130,35 @@ class TextureLibrary(private val archive: BigSource) {
         return decoded
     }
 
-    private fun decode(key: String): RenderTexture? {
+    /**
+     * The archive entry [decode] selects for [key] — the single
+     * selection source both the decoder and diagnostics use, so a
+     * reported resolution can never drift from the real path.
+     * Archive lookup keys are full paths; match on the basename with a
+     * preference order: exact name, then .dds, then .tga, then any
+     * entry whose stem matches. (Slice 26: served from the first-match
+     * index — the same entries the four linear scans used to find.)
+     */
+    private fun selectEntry(key: String): BigEntry? {
         val stem = key.substringBeforeLast('.', key)
-        // Archive lookup keys are full paths; match on the basename with a
-        // preference order: exact name, then .dds, then .tga, then any
-        // entry whose stem matches. (Slice 26: served from the first-match
-        // index above — the same entries the four scans used to find.)
         val index = entryIndex
-        val entry = index.byBasename[key]
+        return index.byBasename[key]
             ?: index.byBasename["$stem.dds"]
             ?: index.byBasename["$stem.tga"]
             ?: index.byStem[stem]
-            ?: return null
+    }
+
+    /**
+     * Slice 30 diagnostic: the archive entry name [resolve] would
+     * decode for [textureName] in this library, or null when the name
+     * resolves nowhere here. Read-only; shares [selectEntry] with the
+     * decoder, so the answer IS the decoder's answer.
+     */
+    fun resolveEntryName(textureName: String): String? =
+        selectEntry(keyOf(textureName))?.name
+
+    private fun decode(key: String): RenderTexture? {
+        val entry = selectEntry(key) ?: return null
         val entryName = entry.name
         val bytes = archive.extract(entryName) ?: return null
         return try {

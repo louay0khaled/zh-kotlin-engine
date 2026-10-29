@@ -178,11 +178,13 @@ class ZhRenderer : GLSurfaceView.Renderer {
     private var uTex = 0
     private var uLightDir = 0
     private var uAlphaCutoff = 0
+    private var uTwoSided = 0
     private var instProgram = 0
     private var uInstMvp = 0
     private var uInstTex = 0
     private var uInstLightDir = 0
     private var uInstAlphaCutoff = 0
+    private var uInstTwoSided = 0
     private var particleProgram = 0
     private var uParticleMvp = 0
     private var uParticleTex = 0
@@ -277,7 +279,9 @@ class ZhRenderer : GLSurfaceView.Renderer {
     private class Batch(
         val textureGl: Int, val vao: Int, val vbo: Int, val vertexCount: Int,
         /** Slice 15: the authored material state this batch draws under. */
-        val blend: BlendSpec
+        val blend: BlendSpec,
+        /** Slice 30 (D1): false = cull back faces for this batch. */
+        val twoSided: Boolean = true
     )
 
     /**
@@ -306,10 +310,15 @@ class ZhRenderer : GLSurfaceView.Renderer {
     private class TemplateGroup(
         val textureGl: Int, val vao: Int, val vertexCount: Int,
         /** Slice 15: the authored material state this group draws under. */
-        val blend: BlendSpec
+        val blend: BlendSpec,
+        /** Slice 30 (D1): false = cull back faces for this group. */
+        val twoSided: Boolean = true,
+        /** Slice 30 (D8): the geometry VBO behind [vao], kept so LRU eviction can free it. */
+        val geoVbo: Int = 0
     )
 
-    private val templateBatches = HashMap<String, TemplateBatch?>()
+    /** Insertion-ordered: slice 30 (D8) evicts the oldest skin poses first. */
+    private val templateBatches = LinkedHashMap<String, TemplateBatch?>()
 
     /** Geometry keys already uploaded — the GL mirror of the planner's contract. */
     private val uploadedGeometryKeys = HashSet<String>()
@@ -373,7 +382,10 @@ class ZhRenderer : GLSurfaceView.Renderer {
     private fun onSurfaceCreatedInner() {
         GLES30.glClearColor(0.066f, 0.078f, 0.102f, 1f) // SoftwareRenderer.DEFAULT_BACKGROUND
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
-        GLES30.glDisable(GLES30.GL_CULL_FACE) // the software renderer is two-sided; match it
+        // Slice 30 (D1): hardware culling stays OFF — per-mesh culling
+        // is done in the shared fragment shader (uTwoSided discard),
+        // keyed per batch like the material state.
+        GLES30.glDisable(GLES30.GL_CULL_FACE)
         // Slice 15: anisotropic filtering capability, probed once per
         // context (terrain atlas + ground textures at grazing angles).
         maxAniso = 0f
@@ -388,11 +400,13 @@ class ZhRenderer : GLSurfaceView.Renderer {
         uTex = GLES30.glGetUniformLocation(program, "uTex")
         uLightDir = GLES30.glGetUniformLocation(program, "uLightDir")
         uAlphaCutoff = GLES30.glGetUniformLocation(program, "uAlphaCutoff")
+        uTwoSided = GLES30.glGetUniformLocation(program, "uTwoSided")
         instProgram = buildProgram(INSTANCED_VERTEX_SHADER, FRAGMENT_SHADER)
         uInstMvp = GLES30.glGetUniformLocation(instProgram, "uMvp")
         uInstTex = GLES30.glGetUniformLocation(instProgram, "uTex")
         uInstLightDir = GLES30.glGetUniformLocation(instProgram, "uLightDir")
         uInstAlphaCutoff = GLES30.glGetUniformLocation(instProgram, "uAlphaCutoff")
+        uInstTwoSided = GLES30.glGetUniformLocation(instProgram, "uTwoSided")
         particleProgram = buildProgram(PARTICLE_VERTEX_SHADER, PARTICLE_FRAGMENT_SHADER)
         uParticleMvp = GLES30.glGetUniformLocation(particleProgram, "uMvp")
         uParticleTex = GLES30.glGetUniformLocation(particleProgram, "uTex")
@@ -476,6 +490,7 @@ class ZhRenderer : GLSurfaceView.Renderer {
         useMainProgram(mvp)
         for (batch in staticBatches) {
             applyBlendState(batch.blend, uAlphaCutoff)
+            GLES30.glUniform1f(uTwoSided, if (batch.twoSided) 1f else 0f)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, batch.textureGl)
             GLES30.glBindVertexArray(batch.vao)
             GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, batch.vertexCount)
@@ -677,14 +692,15 @@ class ZhRenderer : GLSurfaceView.Renderer {
         // Slice 15: batches are keyed by (texture, material state) and
         // ordered opaque/cutout first, blend-authored last — the GL
         // mirror of the software renderer's two passes.
-        val byKey = LinkedHashMap<Pair<RenderTexture?, BlendSpec>, MutableList<RenderTri>>()
+        // Slice 30: the key gains the triangle's two-sided flag (D1).
+        val byKey = LinkedHashMap<Triple<RenderTexture?, BlendSpec, Boolean>, MutableList<RenderTri>>()
         for (t in tris) {
             val texKey = if (t.texture != null && t.uv != null) t.texture else null
-            byKey.getOrPut(texKey to t.blend) { mutableListOf() } += t
+            byKey.getOrPut(Triple(texKey, t.blend, t.twoSided)) { mutableListOf() } += t
         }
         val out = mutableListOf<Batch>()
         for ((key, group) in byKey) {
-            val (tex, blend) = key
+            val (tex, blend, twoSided) = key
             val data = interleave(group)
             val vaoArr = IntArray(1)
             GLES30.glGenVertexArrays(1, vaoArr, 0)
@@ -697,7 +713,7 @@ class ZhRenderer : GLSurfaceView.Renderer {
             setupAttribs()
             GLES30.glBindVertexArray(0)
             val glTex = if (tex == null) whiteTexture else textureFor(tex)
-            out += Batch(glTex, vaoArr[0], vboArr[0], group.size * 3, blend)
+            out += Batch(glTex, vaoArr[0], vboArr[0], group.size * 3, blend, twoSided)
         }
         out.sortBy { if (it.blend.needsBlendPass) 1 else 0 }
         return out
@@ -717,22 +733,24 @@ class ZhRenderer : GLSurfaceView.Renderer {
         // correct path and costs nothing measurable at this scale.
         // Slice 15: groups are keyed by (texture, material state) and
         // drawn opaque/cutout first, blend-authored last.
-        val byKey = LinkedHashMap<Pair<RenderTexture?, BlendSpec>, MutableList<RenderTri>>()
+        // Slice 30: the key gains the triangle's two-sided flag (D1).
+        val byKey = LinkedHashMap<Triple<RenderTexture?, BlendSpec, Boolean>, MutableList<RenderTri>>()
         for (t in tris) {
             val texKey = if (t.texture != null && t.uv != null) t.texture else null
-            byKey.getOrPut(texKey to t.blend) { mutableListOf() } += t
+            byKey.getOrPut(Triple(texKey, t.blend, t.twoSided)) { mutableListOf() } += t
         }
         val groups = byKey.entries.sortedBy { if (it.key.second.needsBlendPass) 1 else 0 }
         GLES30.glBindVertexArray(dynamicVao)
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, dynamicVbo)
         setupAttribs()
         for ((key, group) in groups) {
-            val (tex, blend) = key
+            val (tex, blend, twoSided) = key
             val data = interleave(group)
             GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, data.capacity() * 4, data, GLES30.GL_DYNAMIC_DRAW)
             frameCounters.uploaded(data.capacity() * 4)
             val glTex = if (tex == null) whiteTexture else textureFor(tex)
             applyBlendState(blend, uAlphaCutoff)
+            GLES30.glUniform1f(uTwoSided, if (twoSided) 1f else 0f)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, glTex)
             GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, group.size * 3)
             frameCounters.triangles += group.size
@@ -879,6 +897,7 @@ class ZhRenderer : GLSurfaceView.Renderer {
                 for (group in tb.groups) {
                     if (group.blend.needsBlendPass != (pass == 1)) continue
                     applyBlendState(group.blend, uInstAlphaCutoff)
+                    GLES30.glUniform1f(uInstTwoSided, if (group.twoSided) 1f else 0f)
                     GLES30.glBindVertexArray(group.vao)
                     GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, group.textureGl)
                     GLES30.glDrawArraysInstanced(
@@ -902,6 +921,12 @@ class ZhRenderer : GLSurfaceView.Renderer {
      */
     private fun templateBatchFor(key: String, resolver: (String) -> ModelRenderData?): TemplateBatch? {
         if (templateBatches.containsKey(key)) return templateBatches[key]
+        // Slice 30 (D8): skin pose keys churn (one per animation
+        // frame), so their batches are LRU-capped — evict the oldest
+        // BEFORE uploading a new one, freeing its GL objects. Other
+        // keys (templates, parts, condition states) are bounded by
+        // the data and stay resident as before.
+        if (key.startsWith("skin:")) evictSkinBatchesDownTo(SKIN_BATCH_CAP - 1)
         val data = resolver(key)
         val built = data?.let { buildTemplateBatch(it) }
         templateBatches[key] = built
@@ -914,18 +939,37 @@ class ZhRenderer : GLSurfaceView.Renderer {
         return built
     }
 
+    /** Slice 30 (D8): free the oldest resident skin-pose batches until at most [cap] remain. */
+    private fun evictSkinBatchesDownTo(cap: Int) {
+        val skinKeys = templateBatches.keys.filter { it.startsWith("skin:") }
+        var remaining = skinKeys.size
+        if (remaining <= cap) return
+        for (key in skinKeys) {
+            if (remaining <= cap) break
+            val tb = templateBatches.remove(key) ?: continue
+            uploadedGeometryKeys -= key
+            for (g in tb.groups) {
+                GLES30.glDeleteVertexArrays(1, intArrayOf(g.vao), 0)
+                if (g.geoVbo != 0) GLES30.glDeleteBuffers(1, intArrayOf(g.geoVbo), 0)
+            }
+            GLES30.glDeleteBuffers(1, intArrayOf(tb.instanceVbo), 0)
+            remaining--
+        }
+        refreshTexturePins()
+    }
+
     private fun buildTemplateBatch(data: ModelRenderData): TemplateBatch {
         val vboArr = IntArray(1)
         GLES30.glGenBuffers(1, vboArr, 0)
         val instanceVbo = vboArr[0]
-        val byKey = LinkedHashMap<Pair<RenderTexture?, BlendSpec>, MutableList<RenderTri>>()
+        val byKey = LinkedHashMap<Triple<RenderTexture?, BlendSpec, Boolean>, MutableList<RenderTri>>()
         for (t in data.trisModelSpace) {
             val texKey = if (t.texture != null && t.uv != null) t.texture else null
-            byKey.getOrPut(texKey to t.blend) { mutableListOf() } += t
+            byKey.getOrPut(Triple(texKey, t.blend, t.twoSided)) { mutableListOf() } += t
         }
         val groups = mutableListOf<TemplateGroup>()
         for ((key, group) in byKey) {
-            val (tex, blend) = key
+            val (tex, blend, twoSided) = key
             val interleaved = interleave(group)
             val vaoArr = IntArray(1)
             GLES30.glGenVertexArrays(1, vaoArr, 0)
@@ -941,7 +985,7 @@ class ZhRenderer : GLSurfaceView.Renderer {
             setupInstanceAttribs(instanceVbo)
             GLES30.glBindVertexArray(0)
             val glTex = if (tex == null) whiteTexture else textureFor(tex)
-            groups += TemplateGroup(glTex, vaoArr[0], group.size * 3, blend)
+            groups += TemplateGroup(glTex, vaoArr[0], group.size * 3, blend, twoSided, geoArr[0])
         }
         return TemplateBatch(groups, instanceVbo, 0)
     }
@@ -1163,6 +1207,9 @@ class ZhRenderer : GLSurfaceView.Renderer {
         /** Slice 26: GL texture residency ceiling — this cache's share of the owner's ~2 GB per-load budget (see the textureCacheByteCap doc and EngineLoader's budget block). */
         const val TEXTURE_CACHE_BYTE_CAP = 1024L * 1024 * 1024
 
+        /** Slice 30 (D8): resident skin-pose batches ceiling (~64 poses x ~22 KB ≈ 1.4 MB). */
+        const val SKIN_BATCH_CAP = 64
+
         // "#version" must be the very first bytes of the shader source:
         // strict GLSL drivers reject it on any later line, and a raw string
         // whose content starts on the next line prepends a newline.
@@ -1228,11 +1275,17 @@ class ZhRenderer : GLSurfaceView.Renderer {
             uniform sampler2D uTex;
             uniform vec3 uLightDir;
             uniform float uAlphaCutoff;
+            uniform float uTwoSided;
             in vec3 vNormal;
             in vec2 vUv;
             in vec3 vColor;
             out vec4 fragColor;
             void main() {
+                // Slice 30 (D1): per-mesh backface culling, as retail
+                // does — single-sided meshes (no W3D_MESH_FLAG_TWO_SIDED)
+                // drop back faces. A discard in the shared shader keeps
+                // GL_CULL_FACE off, so batching/order logic is untouched.
+                if (uTwoSided < 0.5 && !gl_FrontFacing) discard;
                 vec3 n = normalize(vNormal);
                 if (!gl_FrontFacing) n = -n;
                 float diff = max(dot(n, uLightDir), 0.0);

@@ -1,11 +1,16 @@
 package zhe.test
 
 import zhe.big.BigArchive
+import zhe.render3d.AnimChannelType
 import zhe.render3d.Animator
 import zhe.render3d.Mat4
 import zhe.render3d.Quat
+import zhe.render3d.W3dAnimChannel
+import zhe.render3d.W3dAnimation
 import zhe.render3d.W3dAnimationExtractor
 import zhe.render3d.W3dGeometryExtractor
+import zhe.render3d.W3dModel
+import zhe.render3d.W3dPivot
 import zhe.w3d.Vec3
 import zhe.w3d.W3dFile
 import java.io.File
@@ -29,9 +34,56 @@ fun testAnim() {
     testAnimSyntheticDecode()
     testAnimSampling()
     testAnimAnimatorSynthetic()
+    testAnimLocalFrameDelta()
     testAnimRealPlain()
     testAnimRealCompressed()
     testAnimRealCensus()
+}
+
+/**
+ * Slice 30 (D2): translation deltas apply in the pivot's OWN
+ * bind-rotated local frame. The fixture's pivot has a rotZ(90) bind
+ * rotation, so a +2 X channel delta must land as +2 in world Y —
+ * under the pre-fix parent-frame addition it landed as +2 in X and
+ * threw rigid attachments (infantry rifles on rotated gun bones)
+ * off the body.
+ */
+private fun testAnimLocalFrameDelta() {
+    val s = sqrt(2f) / 2f
+    val model = W3dModel(
+        sourceName = "FIXTURE.W3D",
+        meshes = emptyList(),
+        pivots = listOf(
+            W3dPivot("ROOT", -1, Vec3(0f, 0f, 0f), Vec3(0f, 0f, 0f), Quat(0f, 0f, 0f, 1f)),
+            W3dPivot("GUN", 0, Vec3(1f, 2f, 3f), Vec3(0f, 0f, 0f), Quat(0f, 0f, s, s))
+        ),
+        hierarchyName = "FIXTURE",
+        pivotOfMesh = emptyMap(),
+        skinMeshes = emptySet(),
+        hasHlod = false, hasHModel = false,
+        animationChunks = 0, compressedAnimationChunks = 0,
+        morphAnimationChunks = 0, animationChannels = 1
+    )
+    val anim = W3dAnimation(
+        name = "FIXTURE_A", hierarchyName = "FIXTURE", version = 1,
+        numFrames = 5, frameRate = 30,
+        channels = listOf(
+            W3dAnimChannel(
+                pivot = 1, type = AnimChannelType.X_TRANSLATION, vecLen = 1,
+                firstFrame = 0, lastFrame = 4,
+                keyFrames = intArrayOf(0, 1, 2, 3, 4),
+                values = floatArrayOf(2f, 2f, 2f, 2f, 2f)
+            )
+        ),
+        visChannels = emptyList(), compressed = false
+    )
+    val posed = Animator.posedPivots(model, anim, 2f)
+    val t = posed[1].translation
+    approxA("anim.localFrame.x", 1f, t.x)
+    approxA("anim.localFrame.y", 4f, t.y)
+    approxA("anim.localFrame.z", 3f, t.z)
+    Check.isTrue("anim.localFrame.rotationKept", posed[1].rotation == model.pivots[1].rotation)
+    Check.isTrue("anim.localFrame.rootUntouched", posed[0] == model.pivots[0])
 }
 
 private fun approxA(name: String, expected: Float, actual: Float, eps: Float = 0.001f) {

@@ -144,7 +144,7 @@ object ModelTriangles {
                 val uvArr = if (uv != null) floatArrayOf(
                     uv[i0 * 2], uv[i0 * 2 + 1], uv[i1 * 2], uv[i1 * 2 + 1], uv[i2 * 2], uv[i2 * 2 + 1]
                 ) else null
-                out += RenderTri(p(i0), p(i1), p(i2), n(i0), n(i1), n(i2), uvArr, texFor(t), flatColor(mesh.fullName), meshTint)
+                out += RenderTri(p(i0), p(i1), p(i2), n(i0), n(i1), n(i2), uvArr, texFor(t), flatColor(mesh.fullName), meshTint, twoSided = mesh.twoSided)
             }
         }
         return out
@@ -386,6 +386,16 @@ class LayeredSource(
  */
 private const val MODEL_CACHE_CAP = 2048
 private const val PART_CACHE_CAP = 4096
+private const val SKIN_POSE_CACHE_CAP = 512
+
+/**
+ * Slice 30 (D8): the planner geometry key of one skinned pose —
+ * "skin:<template>|<animation>|<frame>|<loop>". A pose is static
+ * geometry (uploaded once, instanced per entity), which is what
+ * takes skinned units off the per-frame triangle soup.
+ */
+fun skinGeometryKey(templateName: String, animName: String, frameInt: Int, loop: Boolean): String =
+    "skin:$templateName|${animName.lowercase()}|$frameInt|$loop"
 
 /**
  * Parity integration: the FX layer's data for one INI fingerprint —
@@ -648,7 +658,21 @@ class GameBundle(
      * rig part's static geometry — its meshes only, still in bind
      * model space; the composer's delta matrix moves them per frame.
      */
+    /** Slice 30 (D8): posed skinned geometry, access-ordered + capped like [partCache]. */
+    private val skinPoseCache = LinkedHashMap<String, ModelRenderData?>(32, 0.75f, true)
+
     fun geometryFor(key: String): ModelRenderData? {
+        // Slice 30 (D8): a skinned pose key resolves the posed
+        // model-space render data for (template, animation, frame) —
+        // the same construction the old overlay path rebuilt per
+        // snapshot, now produced once per pose and instanced.
+        if (key.startsWith("skin:")) return synchronized(skinPoseCache) {
+            if (skinPoseCache.containsKey(key)) return skinPoseCache[key]
+            val data = buildSkinPoseData(key)
+            skinPoseCache[key] = data
+            evictDownTo(skinPoseCache, SKIN_POSE_CACHE_CAP)
+            data
+        }
         // Parity integration: a condition-state model ("cs:<W3D model
         // name>") resolves by model name, not by template.
         if (key.startsWith("cs:")) return modelForModelName(key.substring(3))
@@ -661,6 +685,22 @@ class GameBundle(
             evictDownTo(partCache, partCacheCap)
             data
         }
+    }
+
+    /** Slice 30 (D8): parse a "skin:" key and build its posed render data. */
+    private fun buildSkinPoseData(key: String): ModelRenderData? {
+        val parts = key.substring(5).split('|')
+        if (parts.size != 4) return null
+        val assets = skinAssetsFor(parts[0]) ?: return null
+        val anim = assets.animation(parts[1]) ?: return null
+        val frame = parts[2].toIntOrNull() ?: return null
+        val loop = parts[3] == "true"
+        val placed = Skinner.placedMeshesSkinned(assets.model, anim, frame.toFloat(), loop)
+        val data = buildModelRenderData(
+            assets.model, assets.libraries, assets.treeTextureName,
+            placedOverride = placed
+        )
+        return if (data.completeMeshCount == 0) null else data
     }
 
     private fun buildPartData(templateName: String, selector: String): ModelRenderData? {

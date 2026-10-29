@@ -6,6 +6,7 @@ import zhe.render3d.Mat4
 import zhe.render3d.Quat
 import zhe.render3d.RenderTexture
 import zhe.render3d.RenderTri
+import zhe.render3d.SceneBuilder
 import zhe.render3d.SoftwareRenderer
 import zhe.render3d.W3dGeometryExtractor
 import zhe.w3d.Vec3
@@ -26,6 +27,78 @@ fun testRender3d() {
     testRender3dSamplingStep0()
     testRender3dExtractionFixture()
     testRender3dRealModel()
+    testRender3dTwoSided()
+    testRender3dShadowBlob()
+}
+
+/**
+ * Slice 30 (D7): the blob-shadow asset — a radial alpha gradient
+ * (opaque centre, transparent corners/edges) on a shared texture,
+ * and the ground quad built from it: two triangles, alpha-blended,
+ * no depth write, spanning exactly the requested radius.
+ */
+private fun testRender3dShadowBlob() {
+    val tex = zhe.render3d.ShadowBlob.texture
+    val s = zhe.render3d.ShadowBlob.SIZE
+    fun alpha(x: Int, y: Int) = (tex.argb[y * s + x] ushr 24) and 0xFF
+    Check.isTrue("r3d.blob.centerOpaque (was ${alpha(s / 2, s / 2)})", alpha(s / 2, s / 2) > 150)
+    Check.isTrue("r3d.blob.cornerClear", alpha(0, 0) == 0 && alpha(s - 1, s - 1) == 0)
+    Check.isTrue(
+        "r3d.blob.fallsOff",
+        alpha(s / 2, s / 2) > alpha(s / 2 + s / 4, s / 2) && alpha(s / 2 + s / 4, s / 2) > 0
+    )
+    val tris = zhe.render3d.ShadowBlob.tris(10f, 20f, 3f, 5f)
+    Check.isTrue("r3d.blob.twoTris", tris.size == 2)
+    Check.isTrue("r3d.blob.sharedTexture", tris.all { it.texture === tex })
+    Check.isTrue("r3d.blob.blendPass", tris.all { it.blend.needsBlendPass && !it.blend.depthWrite })
+    val xs = tris.flatMap { listOf(it.p0.x, it.p1.x, it.p2.x) }
+    val ys = tris.flatMap { listOf(it.p0.y, it.p1.y, it.p2.y) }
+    val zs = tris.flatMap { listOf(it.p0.z, it.p1.z, it.p2.z) }
+    Check.isTrue(
+        "r3d.blob.extent (x ${xs.min()}-${xs.max()}, y ${ys.min()}-${ys.max()}, z ${zs.toSet()})",
+        xs.min() == 5f && xs.max() == 15f && ys.min() == 15f && ys.max() == 25f && zs.all { it == 3f }
+    )
+}
+
+/**
+ * Slice 30 (D1): the extractor reads W3D_MESH_FLAG_TWO_SIDED
+ * (MESH_HEADER3 attributes bit 0x2000). Measured on the real files:
+ * every ZBSupplyDK mesh header has attributes 0 (its four Lightbeam
+ * floodlight cones are single-sided — drawn two-sided they
+ * double-blend into the solid white cones of the device audit),
+ * while AVHUMMER's HEADLIGHT01 carries 0x2170 and is genuinely
+ * two-sided.
+ */
+private fun testRender3dTwoSided() {
+    val home = listOfNotNull(System.getenv("HOME"), System.getProperty("user.home")).firstOrNull()
+    // ZBSupplyDK ships in the Classic W3D.big; AVHUMMER in W3DZH.big.
+    val archiveFiles = listOfNotNull(
+        home?.let { File(it, "workspace/user/files/W3DZH.big") },
+        File("data/W3D.big"),
+        home?.let { File(it, "workspace/projects/zh-kotlin-engine/data/W3D.big") }
+    ).filter { it.isFile }
+    if (archiveFiles.isEmpty()) {
+        println("  (r3d two-sided checks skipped: no W3D archive present)")
+        return
+    }
+    val archives = archiveFiles.map { BigArchive.parse(it.readBytes()) }
+    fun model(name: String) = archives.firstNotNullOfOrNull { SceneBuilder.findModelBytes(it, name) }
+        ?.let { W3dGeometryExtractor.extract(it.first, it.second) }
+    val dock = model("ZBSupplyDK")
+    Check.isTrue("r3d.twoSided.dockFound", dock != null)
+    if (dock != null) {
+        Check.isTrue(
+            "r3d.twoSided.dockAllSingle (twoSided=${dock.meshes.count { it.twoSided }}/${dock.meshes.size})",
+            dock.meshes.all { !it.twoSided }
+        )
+    }
+    val hummer = model("AVHUMMER")
+    Check.isTrue("r3d.twoSided.hummerFound", hummer != null)
+    if (hummer != null) {
+        val headlight = hummer.meshes.firstOrNull { it.fullName == "AVHUMMER.HEADLIGHT01" }
+        Check.isTrue("r3d.twoSided.headlightFound", headlight != null)
+        Check.isTrue("r3d.twoSided.headlightTwoSided", headlight?.twoSided == true)
+    }
 }
 
 private fun approx(name: String, expected: Float, actual: Float, eps: Float = 0.01f) {

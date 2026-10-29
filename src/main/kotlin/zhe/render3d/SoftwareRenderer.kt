@@ -31,7 +31,15 @@ class RenderTri(
      * pre-slice-28 construction, so static/software renders are
      * unchanged.
      */
-    val tread: Boolean = false
+    val tread: Boolean = false,
+    /**
+     * Slice 30 (D1): false when the source mesh does NOT carry
+     * W3D_MESH_FLAG_TWO_SIDED — renderers cull its back faces, as
+     * retail does. True (the default) for every pre-slice-30
+     * construction, so terrain/overlay/synthetic triangles render
+     * exactly as before.
+     */
+    val twoSided: Boolean = true
 )
 
 /**
@@ -165,6 +173,13 @@ class SoftwareRenderer(val width: Int, val height: Int) {
 
         val area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
         if (abs(area) < 1e-6f) return
+        // Slice 30 (D1): per-mesh backface culling, as retail does —
+        // single-sided meshes (no W3D_MESH_FLAG_TWO_SIDED) drop their
+        // back faces. Screen Y grows downward, so a front-facing
+        // triangle winds with NEGATIVE signed area under this
+        // projection (verified against the Supply Dock render: the
+        // pad's top face survives and the floodlight cones halve).
+        if (!tri.twoSided && area > 0f) return
 
         val minX = maxOf(0, minOf(x0, x1, x2).toInt())
         val maxX = minOf(width - 1, maxOf(x0, x1, x2).toInt())

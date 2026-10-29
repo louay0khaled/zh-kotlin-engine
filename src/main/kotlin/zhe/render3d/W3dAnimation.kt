@@ -67,7 +67,12 @@ import kotlin.math.floor
  * channel values in [0, 0.01] / [0, 1.03] — as absolute positions the
  * lamp would sit inside the hull floor; as deltas it stays on its
  * mast. So a posed pivot is:
- *   translation = bind.translation + channel deltas (componentwise)
+ *   translation = bind.translation + bind.rotation x channel deltas
+ *                 (the deltas are measured in the pivot's OWN
+ *                 bind-rotated local frame — slice-30 identification
+ *                 D2: BONE-GUN's large correction rotation proved it;
+ *                 componentwise parent-frame addition threw the
+ *                 Ranger's rifle ~3.5 units off his hands)
  *   rotation    = bind.rotation * channel delta (delta applied in
  *                 the pivot's own local space, so a mounted part
  *                 spins about its own axle)
@@ -401,9 +406,20 @@ object Animator {
 
     /**
      * The model's pivots posed at fractional [frame]. Pivots without
-     * channels keep their bind transform; translation deltas add to
-     * the bind translation componentwise; a quaternion channel's delta
+     * channels keep their bind transform; a quaternion channel's delta
      * composes as bind.rotation * delta.
+     *
+     * Translation channels are deltas in the pivot's OWN bind-rotated
+     * local frame: posed translation = bind.translation +
+     * bind.rotation x (dx, dy, dz). Slice-30 identification (probe 7/8,
+     * `slice30-identification.md` D2) proved this reading against the
+     * retail Ranger rig: BONE-GUN's bind rotation is a large arbitrary
+     * correction rotation, and only the local-frame reading keeps the
+     * rifle in both hands across STA and RNA; adding the deltas in the
+     * parent frame (the previous behaviour) threw the gun ~3.5 units
+     * off the chest. Body bones have near-axial bind rotations, which
+     * is why the error was invisible everywhere except rigid attachments
+     * on rotated pivots (infantry weapons).
      */
     fun posedPivots(model: W3dModel, anim: W3dAnimation, frame: Float, loop: Boolean = true): List<W3dPivot> {
         if (anim.channels.isEmpty()) return model.pivots
@@ -411,23 +427,39 @@ object Animator {
         val scratch = FloatArray(4)
         return model.pivots.mapIndexed { index, bind ->
             val pivotChannels = byPivot[index] ?: return@mapIndexed bind
-            var tx = bind.translation.x
-            var ty = bind.translation.y
-            var tz = bind.translation.z
+            var dx = 0f
+            var dy = 0f
+            var dz = 0f
             var rotation = bind.rotation
             for (channel in pivotChannels) {
                 channel.sample(frame, loop, anim.numFrames, scratch)
                 when (channel.type) {
-                    AnimChannelType.X_TRANSLATION -> tx = bind.translation.x + scratch[0]
-                    AnimChannelType.Y_TRANSLATION -> ty = bind.translation.y + scratch[0]
-                    AnimChannelType.Z_TRANSLATION -> tz = bind.translation.z + scratch[0]
+                    AnimChannelType.X_TRANSLATION -> dx = scratch[0]
+                    AnimChannelType.Y_TRANSLATION -> dy = scratch[0]
+                    AnimChannelType.Z_TRANSLATION -> dz = scratch[0]
                     AnimChannelType.QUATERNION -> {
                         val delta = Quat(scratch[0], scratch[1], scratch[2], scratch[3]).normalized()
                         rotation = (bind.rotation * delta).normalized()
                     }
                 }
             }
-            bind.copy(translation = Vec3(tx, ty, tz), rotation = rotation)
+            // Rotate the assembled delta by the bind rotation via the
+            // quaternion sandwich q * (d, 0) * q^-1 — NOT
+            // Mat4.transformDirection, which normalizes (it is the
+            // normals helper) and would shrink every delta to unit
+            // length.
+            val q = bind.rotation
+            val qc = Quat(-q.x, -q.y, -q.z, q.w)
+            val rr = q * Quat(dx, dy, dz, 0f) * qc
+            val local = Vec3(rr.x, rr.y, rr.z)
+            bind.copy(
+                translation = Vec3(
+                    bind.translation.x + local.x,
+                    bind.translation.y + local.y,
+                    bind.translation.z + local.z
+                ),
+                rotation = rotation
+            )
         }
     }
 

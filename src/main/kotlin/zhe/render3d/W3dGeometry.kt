@@ -106,7 +106,15 @@ class W3dMeshGeometry(
     val singleShaderIndex: Int = 0,
     val shaders: List<W3dShader> = emptyList(),
     /** Slice 28: per-vertex skin influences (VERTEX_INFLUENCES), or null when the mesh carries none. */
-    val influences: List<VertexInfluence>? = null
+    val influences: List<VertexInfluence>? = null,
+    /**
+     * Slice 30 (D1): the mesh's MESH_HEADER3 attributes carry
+     * W3D_MESH_FLAG_TWO_SIDED (0x2000). Retail culls back faces per
+     * mesh unless this flag is set (Thyme meshgeometry.cpp); meshes
+     * without a header (hand-built fixtures) default to two-sided so
+     * synthetic geometry renders exactly as before.
+     */
+    val twoSided: Boolean = true
 ) {
     /** Canonical "CONTAINER.MESH" name, upper-cased (W3D names are case-insensitive). */
     val fullName: String get() = "$containerName.$meshName".uppercase()
@@ -467,6 +475,9 @@ object HouseColor {
 
 object W3dGeometryExtractor {
 
+    /** MESH_HEADER3 attributes bit: the mesh renders two-sided (no backface culling). */
+    const val W3D_MESH_FLAG_TWO_SIDED: Long = 0x2000L
+
     fun extract(fileName: String, bytes: ByteArray): W3dModel {
         val file = W3dFile.parse(bytes)
         val meshes = mutableListOf<W3dMeshGeometry>()
@@ -672,7 +683,8 @@ object W3dGeometryExtractor {
             triangleShaderIds = triangleShaderIds,
             singleShaderIndex = singleShaderIndex,
             shaders = shaders,
-            influences = influences
+            influences = influences,
+            twoSided = header == null || (header.attributes and W3D_MESH_FLAG_TWO_SIDED) != 0L
         )
     }
 

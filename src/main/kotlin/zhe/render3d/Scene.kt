@@ -8,6 +8,7 @@ import zhe.ini.IniParser
 import zhe.ini.splitOnWhitespace
 import zhe.io.FormatException
 import zhe.map.BlendTileData
+import zhe.map.BlendTileRecord
 import zhe.map.HeightMapData
 import zhe.map.MapObject
 import zhe.map.TerrainTextureClass
@@ -354,14 +355,35 @@ object TerrainBaker {
         )
     }
 
-    /** Stage 2's blend weight rule, verbatim. */
-    private fun blendWeight(horiz: Boolean, vert: Boolean, rD: Boolean, lD: Boolean): Double {
-        val dirs = listOf(horiz, vert, rD, lD).count { it }
-        return when {
-            rD || lD -> 0.5
-            dirs > 0 -> 0.35
-            else -> 0.5
-        }
+    /**
+     * Slice 30 (D5): the blend weight of one subpixel — a spatial
+     * ramp along the record's flagged direction, replacing stage 2's
+     * constant-per-cell weight (the diamond checkerboard of the
+     * device audit). The flag geometry is DERIVED FROM THE MAP DATA
+     * (probe Slice30BlendDirProbe, ~30k neighbour-coherence samples
+     * on Alpine Assault, noise ~1%): the blend target encroaches
+     * from the flagged side —
+     *   horiz: from +x (inverted: −x)     vert: from +y (inverted: −y)
+     *   rightDiagonal: from the (+x,+y) corner (inverted: (+x,−y))
+     *   leftDiagonal:  from the (−x,+y) corner (inverted: (−x,−y))
+     * so the weight is the subpixel's normalised coordinate along
+     * that encroachment, reaching 1 at the target edge — continuous
+     * with the neighbouring cell, which is pure target. Multi-flag
+     * records (rare) take the max coordinate (union of
+     * encroachments). The map carries no edge-alpha tiles on retail
+     * maps (Alpine: edgeTiles=0, no custom edge classes), so this
+     * procedural ramp IS the data's mechanism. longDiagonal's
+     * distinct retail curve is not recoverable from the data (the
+     * depth census shows no regional difference) and is NOT
+     * modelled — long records use the same diagonal ramp.
+     */
+    private fun blendWeightAt(rec: BlendTileRecord, fx: Double, fy: Double): Double {
+        var s = 0.0
+        if (rec.horiz) s = maxOf(s, if (rec.inverted) 1.0 - fx else fx)
+        if (rec.vert) s = maxOf(s, if (rec.inverted) 1.0 - fy else fy)
+        if (rec.rightDiagonal) s = maxOf(s, if (rec.inverted) (fx + (1.0 - fy)) / 2.0 else (fx + fy) / 2.0)
+        if (rec.leftDiagonal) s = maxOf(s, if (rec.inverted) ((1.0 - fx) + (1.0 - fy)) / 2.0 else ((1.0 - fx) + fy) / 2.0)
+        return s.coerceIn(0.0, 1.0)
     }
 
     private class Thumbnail(val pixels: IntArray, val overflow: Boolean)
@@ -493,21 +515,23 @@ object TerrainBaker {
                         }
 
                         fun applyBlend(
-                            horiz: Boolean, vert: Boolean, rD: Boolean, lD: Boolean,
+                            rec: BlendTileRecord,
                             target: Pair<TerrainTextureClass?, Thumbnail?>?
                         ): Int {
-                            val weight = blendWeight(horiz, vert, rD, lD)
+                            val weight = blendWeightAt(
+                                rec, (i + 0.5) / p, (j + 0.5) / p
+                            )
                             val tSample = target?.second?.pixels?.get(sp)
                             if (tSample != null) return mix(col, tSample, weight)
                             val tCol = target?.first?.let { classColor(it.name) } ?: return col
                             return mix(col, tCol, weight)
                         }
                         if (blendRec != null) {
-                            col = applyBlend(blendRec.horiz, blendRec.vert, blendRec.rightDiagonal, blendRec.leftDiagonal, blendThumb)
+                            col = applyBlend(blendRec, blendThumb)
                             if (blendThumb?.second != null) blendMixes++
                         }
                         if (extraRec != null) {
-                            col = applyBlend(extraRec.horiz, extraRec.vert, extraRec.rightDiagonal, extraRec.leftDiagonal, extraThumb)
+                            col = applyBlend(extraRec, extraThumb)
                             if (extraThumb?.second != null) extraBlendMixes++
                         }
                         if (cliffRec != null) {
@@ -961,7 +985,7 @@ fun buildModelRenderData(
             if (isTread) treadTris++
             out += RenderTri(
                 p(i0), p(i1), p(i2), n(i0), n(i1), n(i2), uvArr, tex, sceneFlatColor(mesh.fullName),
-                meshTint, mesh.blendForTriangle(t), isTread
+                meshTint, mesh.blendForTriangle(t), isTread, mesh.twoSided
             )
             if (tex != null) textured++ else flat++
         }
@@ -994,7 +1018,7 @@ fun transformTris(tris: List<RenderTri>, m: Mat4): List<RenderTri> =
         RenderTri(
             m.transformPoint(t.p0), m.transformPoint(t.p1), m.transformPoint(t.p2),
             m.transformDirection(t.n0), m.transformDirection(t.n1), m.transformDirection(t.n2),
-            t.uv, t.texture, t.flatColor, t.tint, t.blend, t.tread
+            t.uv, t.texture, t.flatColor, t.tint, t.blend, t.tread, t.twoSided
         )
     }
 

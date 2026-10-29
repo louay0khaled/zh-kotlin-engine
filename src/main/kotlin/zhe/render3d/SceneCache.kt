@@ -62,7 +62,7 @@ object SceneCache {
      * logical comparisons (probes/tests). v2 entries are rejected by
      * the version check and rebuilt once.
      */
-    const val FORMAT_VERSION = 3
+    const val FORMAT_VERSION = 4
 
     private val MAGIC = byteArrayOf(0x5A, 0x48, 0x53, 0x43) // "ZHSC"
 
@@ -182,6 +182,7 @@ object SceneCache {
             putInt(tri.flatColor); putInt(tri.tint)
             putInt(tri.blend.srcBlend); putInt(tri.blend.dstBlend)
             putInt(if (tri.blend.alphaTest) 1 else 0); putInt(if (tri.blend.depthWrite) 1 else 0)
+            putInt(if (tri.twoSided) 1 else 0)
         }
         return md.digest().toHex()
     }
@@ -198,6 +199,9 @@ object SceneCache {
      * through a digest stream in bulk chunks; the fixed-width hex
      * hash is patched into its header slot once the payload's digest
      * is known.
+     *
+     * Format v4 (slice 30): the per-triangle flags byte gains bit 2 —
+     * the triangle's two-sided flag (D1 backface culling).
      */
     fun save(file: File, fingerprint: String, data: Data) {
         val table = textureTable(data.triangles)
@@ -234,7 +238,10 @@ object SceneCache {
                 writeVec(out, tri.p0); writeVec(out, tri.p1); writeVec(out, tri.p2)
                 writeVec(out, tri.n0); writeVec(out, tri.n1); writeVec(out, tri.n2)
                 val uv = tri.uv
-                out.writeByte((if (uv != null) 1 else 0) or (if (tri.texture != null) 2 else 0))
+                out.writeByte(
+                    (if (uv != null) 1 else 0) or (if (tri.texture != null) 2 else 0) or
+                        (if (tri.twoSided) 4 else 0)
+                )
                 if (uv != null) for (f in uv) out.writeFloat(f)
                 if (tri.texture != null) out.writeInt(index[tri.texture]!!)
                 out.writeInt(tri.flatColor)
@@ -316,8 +323,9 @@ object SceneCache {
                     val p0 = readVec(inp); val p1 = readVec(inp); val p2 = readVec(inp)
                     val n0 = readVec(inp); val n1 = readVec(inp); val n2 = readVec(inp)
                     val flags = inp.readByte()
-                    if (flags and 0xFC != 0) return null
+                    if (flags and 0xF8 != 0) return null
                     val uv = if (flags and 1 != 0) FloatArray(6) { inp.readFloat() } else null
+                    val twoSided = flags and 4 != 0
                     val texture = if (flags and 2 != 0) {
                         val idx = inp.readInt()
                         if (idx < 0 || idx >= textures.size) return null
@@ -335,7 +343,7 @@ object SceneCache {
                         alphaTest = blendFlags and 1 != 0,
                         depthWrite = blendFlags and 2 != 0
                     )
-                    tris += RenderTri(p0, p1, p2, n0, n1, n2, uv, texture, flatColor, tint, blend)
+                    tris += RenderTri(p0, p1, p2, n0, n1, n2, uv, texture, flatColor, tint, blend, twoSided = twoSided)
                 }
                 if (digest.read() != -1) return null // trailing garbage
                 if (md.digest().toHex() != expectedHash) return null
