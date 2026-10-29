@@ -344,7 +344,8 @@ class GameSession(
             db.supplyBuildBorderMilli
         ),
         scienceCatalog = db.sciences,
-        sellPercentageTenThousandths = db.sellPercentageTenThousandths
+        sellPercentageTenThousandths = db.sellPercentageTenThousandths,
+        generalPowerTemplates = db.specialPowers
     )
 
     /** The resolved construction palettes (builder template name, lowercase → structure templates). */
@@ -821,6 +822,25 @@ class GameSession(
     // ------------------------------------------------------------ slice 20: superweapon + research orders
 
     /**
+     * Slice 29: the state of one General's power on a human
+     * structure: whether its OCL chain resolved, the named refusal
+     * when it did not (never a substitute), and — for a resolved
+     * power — the science gate and the live per-player timer.
+     */
+    data class GeneralPowerView(
+        val powerName: String,
+        val resolved: Boolean,
+        val refusalReason: String?,
+        val unlocked: Boolean,
+        /** Charged ticks toward [reloadTicks], in session ticks. */
+        val chargeTicks: Int,
+        /** Full reload in session ticks. */
+        val reloadTicks: Int
+    ) {
+        val ready: Boolean get() = resolved && unlocked && chargeTicks >= reloadTicks
+    }
+
+    /**
      * Launch the human superweapon structure [structureId]'s weapon
      * at (xMilli, yMilli). Returns false when the structure is not
      * the human's, not a superweapon, unfinished, or not charged
@@ -907,6 +927,55 @@ class GameSession(
         val s = sim.entity(structureId) ?: return null
         if (!s.isStatic || s.ownerId != human.id) return null
         return s.template.superweapon?.powerName
+    }
+
+    /**
+     * Slice 29: the General's-power state of [powerName] on the
+     * human structure [structureId] — null when the structure is not
+     * the human's or its template carries the power in neither
+     * resolved nor refused form.
+     */
+    fun generalPowerView(structureId: Int, powerName: String): GeneralPowerView? {
+        val s = sim.entity(structureId) ?: return null
+        if (!s.isStatic || s.ownerId != human.id) return null
+        val spec = s.template.generalPower(powerName)
+        if (spec == null) {
+            val reason = s.template.generalPowerRefusals.entries
+                .firstOrNull { it.key.equals(powerName, ignoreCase = true) }?.value
+                ?: return null
+            return GeneralPowerView(
+                powerName = powerName,
+                resolved = false,
+                refusalReason = reason,
+                unlocked = false,
+                chargeTicks = 0,
+                reloadTicks = 0
+            )
+        }
+        val (charged, full) = sim.generalPowerCharge(human, spec)
+        return GeneralPowerView(
+            powerName = spec.powerName,
+            resolved = true,
+            refusalReason = null,
+            unlocked = spec.requiredScience == null ||
+                sim.scienceOwned(human, spec.requiredScience),
+            chargeTicks = charged,
+            reloadTicks = full
+        )
+    }
+
+    /**
+     * Slice 29: launch the human carrier [structureId]'s General's
+     * power [powerName] at (xMilli, yMilli). Returns false when the
+     * structure is not the human's or the kernel refuses (science
+     * gate, charge, carrier state — see [Simulation.fireGeneralPower]).
+     */
+    fun orderGeneralPower(
+        structureId: Int, powerName: String, xMilli: Long, yMilli: Long
+    ): Boolean {
+        val s = sim.entity(structureId) ?: return false
+        if (!s.isStatic || s.ownerId != human.id) return false
+        return sim.fireGeneralPower(human, s, powerName, xMilli, yMilli)
     }
 
     /** Set the rally point for units produced by the human factory [factoryId]. */

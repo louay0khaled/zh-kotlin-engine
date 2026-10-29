@@ -35,13 +35,18 @@ import zhe.gui.ResolvedCommandButton
  * ([GameSession.purchaseScience]) and targeted SPECIAL_POWER
  * buttons whose power is the selected structure's own superweapon
  * spec (armed here, completed through the existing
- * [OrderIntent.LaunchSuperweapon] flow). The unsupported set
- * today, each verified against the kernel:
- *  - SPECIAL_POWER buttons whose power is NOT the primary's own
- *    structure spec — the command-center / General's powers
- *    (Spy Drone, A10 Strike, Paradrop, …): their payloads are
- *    ObjectCreationList effects the kernel never resolved into
- *    specs (only structure-bound powers were, in slice 20);
+ * [OrderIntent.LaunchSuperweapon] flow). Slice 29 resolved the
+ * command-center General's powers whose ObjectCreationList payloads
+ * the kernel can express (delivered bombs, paradrops, the repair
+ * burst — see slice29-ocl-census.md): they arm here and complete
+ * through [OrderIntent.GeneralPower]. The unsupported set today,
+ * each verified against the kernel:
+ *  - SPECIAL_POWER buttons whose power the census refused — the
+ *    payload needs a system the kernel does not have (shroud/stealth
+ *    for Spy Drone and Spy Satellite, a disabled status for Leaflet
+ *    Drop, an aircraft strafe/orbit behaviour for the A10 strike
+ *    and the Spectre Gunship, …): Unsupported with the census's
+ *    named reason, never a substitute effect;
  *  - guarding a specific OBJECT (the retail Guard button ships
  *    NEED_TARGET_POS; its own block comment calls the object
  *    form "legal (thought currently not desired)") — the point
@@ -79,6 +84,11 @@ class SelectionModel(val session: GameSession) {
         data class Repair(val builderId: Int, val structureId: Int) : OrderIntent
         data class CancelConstruction(val siteId: Int) : OrderIntent
         data class LaunchSuperweapon(val structureId: Int, val xMilli: Long, val yMilli: Long) : OrderIntent
+
+        /** Launch a command-center General's power (slice 29) — see [GameSession.orderGeneralPower]. */
+        data class GeneralPower(
+            val structureId: Int, val powerName: String, val xMilli: Long, val yMilli: Long
+        ) : OrderIntent
 
         /**
          * Guard the anchor point — see [zhe.sim.Order.GuardTo] for
@@ -270,6 +280,15 @@ class SelectionModel(val session: GameSession) {
             } else {
                 OrderResult.Rejected("not your superweapon, unfinished, or not charged")
             }
+        is OrderIntent.GeneralPower ->
+            if (session.orderGeneralPower(intent.structureId, intent.powerName, intent.xMilli, intent.yMilli)) {
+                OrderResult.Applied(1)
+            } else {
+                OrderResult.Rejected(
+                    "general's power ${intent.powerName}: not your carrier, " +
+                        "its science is not owned, or its timer is not charged"
+                )
+            }
         is OrderIntent.Guard -> counted(intent.entityIds.size) {
             session.orderGuard(
                 intent.entityIds, intent.xMilli, intent.yMilli,
@@ -434,10 +453,15 @@ class SelectionModel(val session: GameSession) {
                 // own resolved spec (the slice-20 chain: the
                 // Particle Cannon / SCUD Storm / Nuclear Missile
                 // launch buttons name exactly their structure's
-                // SpecialPowerTemplate). Everything else (the
-                // command-center General's powers) rides on
-                // ObjectCreationList payloads the kernel never
-                // resolved, and stays Unsupported, named as such.
+                // SpecialPowerTemplate).
+                // Slice 29: otherwise the button may name one of the
+                // primary's resolved General's powers (the OCL census
+                // in slice29-ocl-census.md) — it arms the same way and
+                // completes through OrderIntent.GeneralPower. A power
+                // the census refused arms nothing and stays
+                // Unsupported WITH ITS NAMED REASON; a power this
+                // structure does not carry at all is Unsupported as
+                // before.
                 val p = needPrimary() ?: return PressResult.Rejected("nothing selected")
                 val power = def.specialPowerName
                 val own = session.superweaponPowerName(p.id)
@@ -448,10 +472,23 @@ class SelectionModel(val session: GameSession) {
                         arm(button, p.id)
                         PressResult.Armed(def.name)
                     }
-                    else -> unsupported(
-                        "power $power is an ObjectCreationList General's power the kernel " +
-                            "does not model (only a structure's own superweapon launches, via its launch button)"
-                    )
+                    else -> {
+                        val view = session.generalPowerView(p.id, power)
+                        when {
+                            view == null -> unsupported(
+                                "power $power is not a power the selected structure " +
+                                    "carries (only its own superweapon and its resolved " +
+                                    "General's powers launch from it)"
+                            )
+                            !view.resolved -> unsupported(
+                                "power $power cannot be delivered: ${view.refusalReason}"
+                            )
+                            else -> {
+                                arm(button, p.id)
+                                PressResult.Armed(def.name)
+                            }
+                        }
+                    }
                 }
             }
             else -> unsupported("command kind '$kind' is not modeled by GameSession")
@@ -485,8 +522,21 @@ class SelectionModel(val session: GameSession) {
             "GUARD_FLYING_UNITS_ONLY" ->
                 issue(OrderIntent.Guard(selectedIds, xMilli, yMilli, flyingOnly = true))
             "SPECIAL_POWER", "SPECIAL_POWER_FROM_SHORTCUT",
-            "SPECIAL_POWER_CONSTRUCT", "SPECIAL_POWER_CONSTRUCT_FROM_SHORTCUT" ->
-                issue(OrderIntent.LaunchSuperweapon(primaryId, xMilli, yMilli))
+            "SPECIAL_POWER_CONSTRUCT", "SPECIAL_POWER_CONSTRUCT_FROM_SHORTCUT" -> {
+                // The armed button names the power: the structure's
+                // own superweapon launches through the slice-20 flow;
+                // anything else the press armed is one of the
+                // structure's resolved General's powers (slice 29).
+                val power = def.specialPowerName
+                val own = session.superweaponPowerName(primaryId)
+                when {
+                    power == null ->
+                        OrderResult.Rejected("${def.name} names no special power")
+                    own != null && own.equals(power, ignoreCase = true) ->
+                        issue(OrderIntent.LaunchSuperweapon(primaryId, xMilli, yMilli))
+                    else -> issue(OrderIntent.GeneralPower(primaryId, power, xMilli, yMilli))
+                }
+            }
             else -> OrderResult.Unsupported("button ${def.name} does not take a ground target in this model")
         }
     }

@@ -49,7 +49,7 @@ object TemplateStore {
         val patchConsumedIniEntries: Int
     )
 
-    const val FORMAT_VERSION = 2 // slice 28: + ObjectTemplate.refundValue, TemplateDb sciences + sell percentage
+    const val FORMAT_VERSION = 3 // slice 29: + ObjectTemplate generalPowers/refusals, TemplateDb specialPowers (v2: slice 28 sciences/sell)
 
     private val MAGIC = byteArrayOf(0x5A, 0x48, 0x54, 0x53) // "ZHTS"
 
@@ -239,6 +239,35 @@ object TemplateStore {
             if (o.superweapon != null) superweapon(o.superweapon)
             str(o.energyUpgradeName)
             out.writeInt(o.refundValue)
+            // Slice 29: General's powers + named refusals.
+            out.writeInt(o.generalPowers.size)
+            for (p in o.generalPowers) generalPower(p)
+            stringMap(o.generalPowerRefusals)
+        }
+
+        fun generalPower(p: GeneralPowerSpec) {
+            out.writeUTF(p.powerName)
+            str(p.requiredScience)
+            out.writeInt(p.reloadTicks)
+            out.writeBoolean(p.createAtEdgeNearSource)
+            out.writeInt(p.variants.size)
+            for (v in p.variants) {
+                str(v.scienceName)
+                generalPowerEffect(v.effect)
+            }
+        }
+
+        fun generalPowerEffect(e: GeneralPowerEffect) {
+            out.writeUTF(e.kind.name)
+            str(e.transportName)
+            out.writeInt(e.impacts.size)
+            for ((w, delay) in e.impacts) { weapon(w); out.writeInt(delay) }
+            out.writeInt(e.spawns.size)
+            for ((name, n) in e.spawns) { out.writeUTF(name); out.writeInt(n) }
+            out.writeLong(e.healAmountMilli)
+            out.writeLong(e.healRadiusMilli)
+            out.writeInt(e.healKindOf.size)
+            for (k in e.healKindOf) out.writeUTF(k)
         }
 
         fun db(db: TemplateDb) {
@@ -299,6 +328,14 @@ object TemplateStore {
                 out.writeInt(s.purchasePointCost)
                 out.writeBoolean(s.grantable)
                 stringList(s.prerequisites)
+            }
+            // Slice 29: the SpecialPower catalog.
+            out.writeInt(db.specialPowers.size)
+            for ((k, s) in db.specialPowers) {
+                out.writeUTF(k)
+                out.writeUTF(s.name)
+                out.writeLong(s.reloadMs)
+                str(s.requiredScience)
             }
         }
 
@@ -435,6 +472,12 @@ object TemplateStore {
             val immortal = inp.readBoolean()
             val superweapon = if (inp.readBoolean()) superweapon() else null
             val energyUpgradeName = str()
+            val refundValue = inp.readInt()
+            // Slice 29: General's powers + named refusals.
+            val gpCount = count()
+            val gPowers = ArrayList<GeneralPowerSpec>(gpCount)
+            repeat(gpCount) { gPowers += generalPower() }
+            val gRefusals = stringMap()
             return ObjectTemplate(
                 name = name,
                 side = side,
@@ -460,7 +503,53 @@ object TemplateStore {
                 immortal = immortal,
                 superweapon = superweapon,
                 energyUpgradeName = energyUpgradeName,
-                refundValue = inp.readInt()
+                refundValue = refundValue,
+                generalPowers = gPowers,
+                generalPowerRefusals = gRefusals
+            )
+        }
+
+        fun generalPower(): GeneralPowerSpec {
+            val powerName = inp.readUTF()
+            val requiredScience = str()
+            val reloadTicks = inp.readInt()
+            val atEdge = inp.readBoolean()
+            val vCount = count()
+            val variants = ArrayList<GeneralPowerVariant>(vCount)
+            repeat(vCount) {
+                variants += GeneralPowerVariant(str(), generalPowerEffect())
+            }
+            return GeneralPowerSpec(
+                powerName = powerName,
+                requiredScience = requiredScience,
+                reloadTicks = reloadTicks,
+                createAtEdgeNearSource = atEdge,
+                variants = variants
+            )
+        }
+
+        fun generalPowerEffect(): GeneralPowerEffect {
+            val kind = GeneralPowerKind.valueOf(inp.readUTF())
+            val transport = str()
+            val iCount = count()
+            val impacts = ArrayList<Pair<WeaponStats, Int>>(iCount)
+            repeat(iCount) { impacts += weapon() to inp.readInt() }
+            val sCount = count()
+            val spawns = ArrayList<Pair<String, Int>>(sCount)
+            repeat(sCount) { spawns += inp.readUTF() to inp.readInt() }
+            val healAmount = inp.readLong()
+            val healRadius = inp.readLong()
+            val kCount = count()
+            val kinds = LinkedHashSet<String>()
+            repeat(kCount) { kinds += inp.readUTF() }
+            return GeneralPowerEffect(
+                kind = kind,
+                transportName = transport,
+                impacts = impacts,
+                spawns = spawns,
+                healAmountMilli = healAmount,
+                healRadiusMilli = healRadius,
+                healKindOf = kinds
             )
         }
 
@@ -532,6 +621,13 @@ object TemplateStore {
                     grantable = sGrantable
                 )
             }
+            // Slice 29: the SpecialPower catalog.
+            val powerCount = count()
+            val specialPowers = LinkedHashMap<String, SpecialPowerStats>()
+            repeat(powerCount) {
+                val key = inp.readUTF()
+                specialPowers[key] = SpecialPowerStats(inp.readUTF(), inp.readLong(), str())
+            }
             return TemplateDb.restored(
                 objects = objects,
                 weapons = weapons,
@@ -551,7 +647,8 @@ object TemplateStore {
                 allowedHeightVariationForBuildingMilli = allowedHeight,
                 supplyBuildBorderMilli = supplyBorder,
                 sciences = sciences,
-                sellPercentageTenThousandths = sellPct
+                sellPercentageTenThousandths = sellPct,
+                specialPowers = specialPowers
             )
         }
 

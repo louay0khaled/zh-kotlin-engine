@@ -213,6 +213,12 @@ class AudioDirector(
             is SimEvent.QueueCancelled -> unmappedEvents++
             is SimEvent.SciencePurchased -> unmappedEvents++
             is SimEvent.ScienceGranted -> unmappedEvents++
+            // Slice 29 events: a General's power's launch/charge
+            // names no cue in the loaded audio data either (their
+            // payload sounds ride the same Fire/impact paths as the
+            // slice-20 launches) — counted unmapped, never invented.
+            is SimEvent.GeneralPowerCharged -> unmappedEvents++
+            is SimEvent.GeneralPowerLaunched -> unmappedEvents++
         }
     }
 

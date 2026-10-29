@@ -119,6 +119,8 @@ fun runAllTests() {
     testGui()
     println("== CONTROL BAR + COMMAND SETS + SELECTION (parity slice, Track B) ==")
     testControlBar()
+    println("== GENERAL'S POWERS: OCL CHAINS (stage 4 slice 29) ==")
+    testGeneralPowers()
     println("== SHELL-FIRST STARTUP CONTRACT (stage 4 slice 25) ==")
     testShellFlow()
     println("== TEMPLATE STORE BINARY CACHE (stage 4 slice 26) ==")

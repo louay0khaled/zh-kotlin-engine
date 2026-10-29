@@ -277,6 +277,20 @@ sealed interface SimEvent {
             "SW_LAUNCHED t=$tick structure=$structureId player=$playerId power=$powerName at=$xMilli,$yMilli"
     }
 
+    /** A General's power finished charging for its player (slice 29). */
+    data class GeneralPowerCharged(val tick: Int, val playerId: Int, val powerName: String) : SimEvent {
+        override fun serialize() = "GP_CHARGED t=$tick player=$playerId power=$powerName"
+    }
+
+    /** A General's power was launched from a carrier structure (slice 29): its effect is applied or scheduled. */
+    data class GeneralPowerLaunched(
+        val tick: Int, val sourceId: Int, val playerId: Int, val powerName: String,
+        val xMilli: Long, val yMilli: Long
+    ) : SimEvent {
+        override fun serialize() =
+            "GP_LAUNCHED t=$tick source=$sourceId player=$playerId power=$powerName at=$xMilli,$yMilli"
+    }
+
     /** A factory accepted a research order (slice 20): cost already deducted. */
     data class ResearchStarted(
         val tick: Int, val factoryId: Int, val playerId: Int, val upgradeName: String, val cost: Int
@@ -432,6 +446,17 @@ class SimPlayer(
      * scenario.
      */
     val sciences = LinkedHashSet<String>()
+
+    /**
+     * Slice 29: this player's General's-power charge, per power
+     * (lowercase power name -> base ticks charged) — the per-player
+     * timer of the retail `SharedSyncedTimer` model. A power accrues
+     * only while it is unlocked (its `RequiredScience` owned, or none
+     * declared) and a completed carrier structure is alive; firing
+     * resets it to 0. Stays empty unless the scenario passes a
+     * SpecialPower catalog to [Simulation].
+     */
+    val generalPowerChargeTicks = LinkedHashMap<String, Int>()
 
     /**
      * One queued item: either a unit production ([template] set) or
@@ -757,7 +782,14 @@ class Simulation(
      * [TemplateDb.sellPercentageTenThousandths]). The default is
      * the measured retail value (50%).
      */
-    val sellPercentageTenThousandths: Int = 5_000
+    val sellPercentageTenThousandths: Int = 5_000,
+    /**
+     * Slice 29: the SpecialPower catalog (pass
+     * [TemplateDb.specialPowers]). Empty (the default) disables
+     * General's powers entirely — no charge accrues and nothing
+     * fires — so every pre-slice-29 scenario is bit-identical.
+     */
+    val generalPowerTemplates: Map<String, SpecialPowerStats> = emptyMap()
 ) {
     init {
         require(ticksPerSecond > 0) { "ticksPerSecond must be positive, got $ticksPerSecond" }
@@ -1227,6 +1259,188 @@ class Simulation(
         return true
     }
 
+    /**
+     * Slice 29: fire the General's power [powerName] from [source] —
+     * a completed carrier structure of [player] — at (xMilli,
+     * yMilli). Validates the catalog gate, ownership, carrier state,
+     * the power's science gate and the per-player charge; on success
+     * the charge resets, [SimEvent.GeneralPowerLaunched] logs, and
+     * the resolved effect applies: delivered payloads schedule from
+     * the flight derivation (see [generalPowerFlightTicks]), the
+     * repair burst applies at once. Returns false — firing nothing —
+     * when any check fails. A power the kernel cannot express is not
+     * in [ObjectTemplate.generalPowers] at all, so it refuses here
+     * too, never with a substitute effect.
+     */
+    fun fireGeneralPower(
+        player: SimPlayer, source: Entity, powerName: String, xMilli: Long, yMilli: Long
+    ): Boolean {
+        if (generalPowerTemplates.isEmpty()) return false
+        if (!source.alive || source.underConstruction || source.ownerId != player.id) return false
+        val spec = source.template.generalPower(powerName) ?: return false
+        val req = spec.requiredScience
+        if (req != null && !scienceOwned(player, req)) return false
+        val key = spec.powerName.lowercase()
+        val full = durationTicks(spec.reloadTicks)
+        if ((player.generalPowerChargeTicks[key] ?: 0) < full) return false
+        // Variant: the first UpgradeOCL whose science the player owns
+        // (retail lists them strongest-first), else the base OCL.
+        val variant = spec.variants.firstOrNull {
+            it.scienceName != null && scienceOwned(player, it.scienceName)
+        } ?: spec.variants.firstOrNull { it.scienceName == null } ?: return false
+        val effect = variant.effect
+        player.generalPowerChargeTicks[key] = 0
+        _events += SimEvent.GeneralPowerLaunched(
+            tick, source.id, player.id, spec.powerName, xMilli, yMilli
+        )
+        val flightTicks = generalPowerFlightTicks(source, spec, effect, xMilli, yMilli)
+        when (effect.kind) {
+            GeneralPowerKind.AREA_DAMAGE -> {
+                for ((weapon, extraDelay) in effect.impacts) {
+                    pendingImpacts += PendingImpact(
+                        tick + flightTicks + durationTicks(extraDelay),
+                        player.id, xMilli, yMilli, weapon, null
+                    )
+                }
+            }
+            GeneralPowerKind.SPAWN_UNITS -> {
+                for ((templateName, count) in effect.spawns) {
+                    pendingGeneralSpawns += PendingGeneralSpawn(
+                        tick + flightTicks, player.id, templateName, count, xMilli, yMilli
+                    )
+                }
+            }
+            GeneralPowerKind.AREA_HEAL -> {
+                for (e in _entities) {
+                    if (!e.alive || e.ownerId != player.id) continue
+                    if (effect.healKindOf.isNotEmpty() &&
+                        e.template.kindOf.intersect(effect.healKindOf).isEmpty()
+                    ) {
+                        continue
+                    }
+                    if (distMilli(e.xMilli, e.yMilli, xMilli, yMilli) >
+                        effect.healRadiusMilli
+                    ) {
+                        continue
+                    }
+                    val max = e.template.maxHealthMilli ?: continue
+                    if (e.healthMilli < max) {
+                        e.healthMilli = minOf(max, e.healthMilli + effect.healAmountMilli)
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    /** Slice 29: [player]'s charged ticks toward [spec]'s full reload (this sim's ticks). */
+    fun generalPowerCharge(player: SimPlayer, spec: GeneralPowerSpec): Pair<Int, Int> =
+        (player.generalPowerChargeTicks[spec.powerName.lowercase()] ?: 0) to
+            durationTicks(spec.reloadTicks)
+
+    /**
+     * Slice 29: the delivery flight of a General's-power effect, in
+     * sim ticks. With `CreateLocation = CREATE_AT_EDGE_NEAR_SOURCE`
+     * the transport enters at the playable-area edge point nearest
+     * the carrier and flies to the target at its template's resolved
+     * speed — the distance/speed derivation is the nuke's
+     * slice-20 flight anchor restated for edge delivery. No
+     * transport, no resolved speed, or no world geometry for the
+     * edge rule (the flight is then measured from the carrier):
+     * documented fallbacks, never invented numbers.
+     */
+    private fun generalPowerFlightTicks(
+        source: Entity,
+        spec: GeneralPowerSpec,
+        effect: GeneralPowerEffect,
+        xMilli: Long,
+        yMilli: Long
+    ): Int {
+        val transportName = effect.transportName ?: return 0
+        val transport = templateIndex[transportName.lowercase()] ?: return 0
+        val speed = transport.speedMilliPerSec
+        if (speed <= 0) return 0
+        var entryX = source.xMilli
+        var entryY = source.yMilli
+        val w = world
+        if (w != null && spec.createAtEdgeNearSource) {
+            val sx = source.xMilli
+            val sy = source.yMilli
+            val dLeft = sx
+            val dBottom = sy
+            val dRight = w.playableWidthMilli - sx
+            val dTop = w.playableHeightMilli - sy
+            when (minOf(dLeft, dBottom, dRight, dTop)) {
+                dLeft -> {
+                    entryX = 0L
+                    entryY = sy
+                }
+                dBottom -> {
+                    entryX = sx
+                    entryY = 0L
+                }
+                dRight -> {
+                    entryX = w.playableWidthMilli
+                    entryY = sy
+                }
+                else -> {
+                    entryX = sx
+                    entryY = w.playableHeightMilli
+                }
+            }
+        }
+        val dist = distMilli(entryX, entryY, xMilli, yMilli)
+        if (dist <= 0) return 0
+        val flightMs = (dist * 1000L + speed - 1) / speed
+        return durationTicks(msecToTicks(flightMs))
+    }
+
+    /** Slice 29: apply one due General's-power unit delivery at its target. */
+    private fun applyGeneralSpawn(s: PendingGeneralSpawn) {
+        val template = templateIndex[s.templateName.lowercase()] ?: return
+        val spacing = maxOf((template.geometryMajorRadiusMilli ?: 10_000L) * 2, 1L)
+        for (i in 0 until s.count) {
+            val (ox, oy) = formationOffset(i, spacing)
+            var x = s.xMilli + ox
+            var y = s.yMilli + oy
+            val w = world
+            if (w != null) {
+                x = x.coerceIn(0L, w.playableWidthMilli)
+                y = y.coerceIn(0L, w.playableHeightMilli)
+            }
+            spawn(template, s.ownerId, x, y, produced = true)
+        }
+    }
+
+    /**
+     * Slice 29: deterministic square-ring formation offsets for a
+     * delivered unit group (index 0 = the target point itself): the
+     * kernel's collapse of the retail parachute/formation scatter,
+     * the same determinism precedent as the slice-20 scientist count.
+     */
+    private fun formationOffset(index: Int, spacing: Long): Pair<Long, Long> {
+        if (index == 0) return 0L to 0L
+        var remaining = index
+        var ring = 1
+        while (true) {
+            val perRing = 8 * ring
+            if (remaining <= perRing) {
+                val pos = remaining - 1
+                val side = pos / (2 * ring)
+                val step = pos % (2 * ring)
+                val r = ring * spacing
+                return when (side) {
+                    0 -> -r + step * spacing to -r
+                    1 -> r to -r + step * spacing
+                    2 -> r - step * spacing to r
+                    else -> -r to r - step * spacing
+                }
+            }
+            remaining -= perRing
+            ring++
+        }
+    }
+
     /** One scheduled superweapon impact; [falloff] is set only for the nuke's ring falloff. */
     private class PendingImpact(
         val atTick: Int,
@@ -1238,6 +1452,18 @@ class Simulation(
     )
 
     private val pendingImpacts = ArrayList<PendingImpact>()
+
+    /** One scheduled General's-power unit delivery (slice 29). */
+    private class PendingGeneralSpawn(
+        val atTick: Int,
+        val ownerId: Int,
+        val templateName: String,
+        val count: Int,
+        val xMilli: Long,
+        val yMilli: Long
+    )
+
+    private val pendingGeneralSpawns = ArrayList<PendingGeneralSpawn>()
 
     /**
      * Apply one landed superweapon impact: every alive targetable
@@ -1944,6 +2170,37 @@ class Simulation(
             }
         }
 
+        // ---- 1.65 general-power charge (slice 29) ----
+        // Per player per power (the retail SharedSyncedTimer model):
+        // a power accrues only while it is UNLOCKED (its
+        // RequiredScience owned, or none declared) and a completed
+        // carrier structure is alive — the delivery module lives on
+        // the carrier. Inert unless the scenario passes a
+        // SpecialPower catalog, so standard scenarios are untouched.
+        if (generalPowerTemplates.isNotEmpty()) {
+            for (p in _players.values) {
+                val carried = LinkedHashMap<String, GeneralPowerSpec>()
+                for (e in _entities) {
+                    if (!e.alive || e.underConstruction || e.ownerId != p.id) continue
+                    for (spec in e.template.generalPowers) {
+                        carried.putIfAbsent(spec.powerName.lowercase(), spec)
+                    }
+                }
+                for ((key, spec) in carried) {
+                    val req = spec.requiredScience
+                    if (req != null && !scienceOwned(p, req)) continue
+                    val full = durationTicks(spec.reloadTicks)
+                    val cur = p.generalPowerChargeTicks[key] ?: 0
+                    if (cur >= full) continue
+                    val next = cur + 1
+                    p.generalPowerChargeTicks[key] = next
+                    if (next >= full) {
+                        _events += SimEvent.GeneralPowerCharged(tick, p.id, spec.powerName)
+                    }
+                }
+            }
+        }
+
         // ---- 2. entities ----
         for (e in _entities) {
             if (!e.alive || !e.canFight) continue
@@ -2145,6 +2402,15 @@ class Simulation(
             if (due.isNotEmpty()) {
                 pendingImpacts.removeAll(due)
                 for (impact in due) applySuperweaponImpact(impact)
+            }
+        }
+        // Slice 29: due General's-power unit deliveries land in
+        // scheduling order, with the impacts.
+        if (pendingGeneralSpawns.isNotEmpty()) {
+            val due = pendingGeneralSpawns.filter { it.atTick <= tick }
+            if (due.isNotEmpty()) {
+                pendingGeneralSpawns.removeAll(due)
+                for (s in due) applyGeneralSpawn(s)
             }
         }
         for (p in projectiles) {

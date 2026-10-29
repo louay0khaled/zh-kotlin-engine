@@ -212,6 +212,101 @@ data class SuperweaponSpec(
     val falloffMinDamageMilli: Long = 0
 )
 
+/**
+ * Slice 29: one `SpecialPower` block of SpecialPower.ini, resolved —
+ * the catalog entry a General's power's timer and science gate read.
+ * [reloadMs] is `ReloadTime` verbatim; [requiredScience] is
+ * `RequiredScience` verbatim (data case), null when the template
+ * declares none (measured: SuperweaponSpySatellite declares none).
+ */
+data class SpecialPowerStats(
+    val name: String,
+    val reloadMs: Long,
+    val requiredScience: String?
+)
+
+/** Slice 29: the kernel-expressible shapes of a General's power's payload. */
+enum class GeneralPowerKind {
+    /** Scheduled area-damage impacts of resolved weapons (delivered bombs, MOAB). */
+    AREA_DAMAGE,
+
+    /** Player-owned units appear at the target (paradrop, rebel ambush). */
+    SPAWN_UNITS,
+
+    /** One-burst heal of the firing player's units at the target (emergency repair). */
+    AREA_HEAL
+}
+
+/**
+ * Slice 29: one resolved payload effect of a General's power — every
+ * number traced to the retail chain that produced it (see
+ * slice29-ocl-census.md). Times are base ticks; the delivery flight
+ * (when [transportName] is set) is added at fire time from the
+ * transport template's resolved speed and the map geometry.
+ */
+data class GeneralPowerEffect(
+    val kind: GeneralPowerKind,
+    /** Transport object name (data case) whose resolved speed anchors the flight delay; null = no flight (applies at launch). */
+    val transportName: String? = null,
+    /** AREA_DAMAGE: (weapon, extra delay in base ticks after the flight) in firing order. */
+    val impacts: List<Pair<WeaponStats, Int>> = emptyList(),
+    /** SPAWN_UNITS: (template name in data case, count) in drop order. */
+    val spawns: List<Pair<String, Int>> = emptyList(),
+    /** AREA_HEAL: heal per entity, milli-units (the marker's `HealingAmount`). */
+    val healAmountMilli: Long = 0,
+    /** AREA_HEAL: the marker's `Radius`, milli-units. */
+    val healRadiusMilli: Long = 0,
+    /** AREA_HEAL: the marker's `KindOf` filter tokens (uppercase). */
+    val healKindOf: Set<String> = emptySet()
+)
+
+/**
+ * Slice 29: one OCL variant of a General's power module: the base OCL
+ * ([scienceName] null) or one `UpgradeOCL = <science> <ocl>` line.
+ * Variants stay in data order — retail lists UpgradeOCL lines
+ * strongest-first, and the kernel takes the first whose science the
+ * firing player owns.
+ */
+data class GeneralPowerVariant(
+    val scienceName: String?,
+    val effect: GeneralPowerEffect
+)
+
+/**
+ * Slice 29: a command-center General's power whose OCL chain resolved
+ * into kernel mechanisms (see slice29-ocl-census.md for the census and
+ * the refusal rules). The timer is per player (the retail
+ * `SharedSyncedTimer` model), gated by [requiredScience]; the module's
+ * carrier structure is the delivery home.
+ */
+data class GeneralPowerSpec(
+    /** The SpecialPower template name (data case). */
+    val powerName: String,
+    /** `RequiredScience` of the SpecialPower template (data case), or null. */
+    val requiredScience: String?,
+    /** `ReloadTime` of the SpecialPower template, in base ticks. */
+    val reloadTicks: Int,
+    /** The module's `CreateLocation` is CREATE_AT_EDGE_NEAR_SOURCE: delivery flies from the edge nearest the carrier. */
+    val createAtEdgeNearSource: Boolean,
+    /** Base variant first, then the module's UpgradeOCL variants in data order. */
+    val variants: List<GeneralPowerVariant>
+)
+
+/** Slice 29: one `OCLSpecialPower` module as written, before chain resolution (loader-internal). */
+private data class RawGeneralPowerModule(
+    /** The module's `SpecialPowerTemplate` (data case). */
+    val powerName: String,
+    /** The module's `OCL` field (data case), when it declares one. */
+    val baseOclName: String?,
+    /** The module's `UpgradeOCL` lines as (science, OCL) pairs, in data order. */
+    val upgradeOcls: List<Pair<String, String>>,
+    /** The module's `CreateLocation` (uppercase), when declared. */
+    val createLocation: String?
+)
+
+/** Slice 29: the outcome of resolving one OCL — exactly one of [effect] / [refusal] is non-null (loader-internal). */
+private class OclResolution(val effect: GeneralPowerEffect?, val refusal: String?)
+
 /** Slice 20: one `Upgrade` block of Upgrade.ini, resolved. */
 data class UpgradeStats(
     /** The upgrade template name (data case), e.g. Upgrade_AmericaAdvancedControlRods. */
@@ -419,9 +514,27 @@ data class ObjectTemplate(
      * a non-zero value (e.g. AmericaSupplyCenter 400 on a 2000
      * cost, GLATunnelNetwork 100 on 800).
      */
-    val refundValue: Int = 0
+    val refundValue: Int = 0,
+    /**
+     * Slice 29: this object's resolved General's powers (its
+     * `OCLSpecialPower` modules whose OCL chains the kernel can
+     * express — see [GeneralPowerSpec] and slice29-ocl-census.md).
+     * Empty for almost every object; command centers carry several.
+     */
+    val generalPowers: List<GeneralPowerSpec> = emptyList(),
+    /**
+     * Slice 29: this object's General's powers that REFUSE, by power
+     * name (data case) with the named reason (the missing kernel
+     * mechanism, from the census). A power present here is never
+     * silently dropped: the session refuses it by name.
+     */
+    val generalPowerRefusals: Map<String, String> = emptyMap()
 ) {
     val isStructure: Boolean get() = "STRUCTURE" in kindOf
+
+    /** Slice 29: the resolved General's power [powerName] this template carries, or null. */
+    fun generalPower(powerName: String): GeneralPowerSpec? =
+        generalPowers.firstOrNull { it.powerName.equals(powerName, ignoreCase = true) }
 }
 
 /** Harvester-AI module classes whose fields define a [SupplySpec] (shared retail schema). */
@@ -677,7 +790,13 @@ class TemplateDb private constructor(
      * The default is the measured retail value, used when a
      * document set carries no GameData.
      */
-    val sellPercentageTenThousandths: Int = 5_000
+    val sellPercentageTenThousandths: Int = 5_000,
+    /**
+     * Slice 29: the SpecialPower.ini catalog (power name, lowercase →
+     * its stats); empty when no SpecialPower document was loaded.
+     * Backs the General's-power timers — see [SpecialPowerStats].
+     */
+    val specialPowers: Map<String, SpecialPowerStats> = emptyMap()
 ) {
     fun objectTemplate(name: String): ObjectTemplate? = objects[name.lowercase()]
 
@@ -708,7 +827,8 @@ class TemplateDb private constructor(
             allowedHeightVariationForBuildingMilli: Long,
             supplyBuildBorderMilli: Long,
             sciences: Map<String, ScienceStats> = emptyMap(),
-            sellPercentageTenThousandths: Int = 5_000
+            sellPercentageTenThousandths: Int = 5_000,
+            specialPowers: Map<String, SpecialPowerStats> = emptyMap()
         ): TemplateDb = TemplateDb(
             objects, weapons, armors, locomotors,
             defaultStartingCash, valuePerSupplyBox, notes,
@@ -718,7 +838,7 @@ class TemplateDb private constructor(
             lowEnergyPenaltyModifierTenThousandths,
             buildSpeedMilli, minDistFromEdgeOfMapForBuildMilli,
             allowedHeightVariationForBuildingMilli, supplyBuildBorderMilli,
-            sciences, sellPercentageTenThousandths
+            sciences, sellPercentageTenThousandths, specialPowers
         )
 
         /**
@@ -838,9 +958,19 @@ class TemplateDb private constructor(
             // the fields WeaponStats does not carry, and per-object
             // pre-passes for the payload chains) ----
             val specialPowerReloadMs = LinkedHashMap<String, Long>()
+            // Slice 29: the same blocks, with RequiredScience, form the
+            // General's-power catalog (TemplateDb.specialPowers).
+            val specialPowerStats = LinkedHashMap<String, SpecialPowerStats>()
             specialPowerDoc?.blocks("SpecialPower")?.forEach { b ->
                 val n = b.name ?: return@forEach
-                b.field("reloadtime")?.let { specialPowerReloadMs[n.lowercase()] = parseLeadingLong(it) }
+                val reload = b.field("reloadtime")?.let { parseLeadingLong(it) } ?: return@forEach
+                specialPowerReloadMs[n.lowercase()] = reload
+                specialPowerStats[n.lowercase()] = SpecialPowerStats(
+                    name = n,
+                    reloadMs = reload,
+                    requiredScience = b.field("requiredscience")?.trim()
+                        ?.takeIf { it.isNotEmpty() && !it.equals("None", ignoreCase = true) }
+                )
             }
             val oclBlocks = LinkedHashMap<String, IniBlock>()
             objectCreationListDoc?.blocks("ObjectCreationList")?.forEach { b ->
@@ -864,6 +994,21 @@ class TemplateDb private constructor(
             // Object name -> the damaging ring of its *SlowDeathBehavior
             // (delay ms, inner/outer radius milli, max/min damage milli).
             val objectBlastRing = LinkedHashMap<String, LongArray>()
+            // Slice 29: General's-power chain pre-passes (see
+            // slice29-ocl-census.md). Object name -> CreationList of
+            // its CreateObjectDie (the DaisyCutter bomb's second hop).
+            val objectCreateObjectDieOcl = LinkedHashMap<String, String>()
+            // Object name -> (SlowDeath DestructionDelay ms, its
+            // `Weapon = <phase> <name>` entries in data order).
+            val objectSlowDeathWeapons =
+                LinkedHashMap<String, Pair<Long, List<Pair<String, String>>>>()
+            // Object name -> (heal amount milli, radius milli, KindOf
+            // tokens) of its SingleBurst AutoHealBehavior (the
+            // emergency-repair markers).
+            val objectAutoHealBurst = LinkedHashMap<String, Triple<Long, Long, Set<String>>>()
+            // Object name -> its Behavior module classes (lowercase):
+            // the marker classification the OCL resolver refuses by.
+            val objectModuleClasses = LinkedHashMap<String, MutableSet<String>>()
             for (doc in objectDocs) {
                 for (b in doc.blocks("Object")) {
                     val n = b.name?.lowercase() ?: continue
@@ -883,6 +1028,7 @@ class TemplateDb private constructor(
                     }
                     for (beh in b.children("Behavior")) {
                         val mc = beh.moduleClass ?: continue
+                        objectModuleClasses.getOrPut(n) { LinkedHashSet() } += mc.lowercase()
                         // The beam's trail remnant carries its weapon
                         // in a FireWeaponUpdate module, not a WeaponSet
                         // (measured: ParticleUplinkCannonTrailRemnant).
@@ -895,6 +1041,40 @@ class TemplateDb private constructor(
                             beh.field("deathweapon") != null
                         ) {
                             objectDeathWeapon.putIfAbsent(n, beh.field("deathweapon")!!.trim())
+                        }
+                        // Slice 29: a bomb's CreateObjectDie second hop.
+                        if (mc.equals("CreateObjectDie", ignoreCase = true)) {
+                            beh.field("creationlist")?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                                objectCreateObjectDieOcl.putIfAbsent(n, it)
+                            }
+                        }
+                        // Slice 29: a gas/marker's SlowDeath weapon
+                        // entries (`Weapon = FINAL <name>`), with the
+                        // DestructionDelay that schedules them.
+                        if (mc.endsWith("SlowDeathBehavior", ignoreCase = true)) {
+                            val entries = beh.fieldAll("weapon").mapNotNull { v ->
+                                val tok = splitOnWhitespace(v)
+                                if (tok.size >= 2) tok[0].uppercase() to tok[1] else null
+                            }
+                            if (entries.isNotEmpty()) {
+                                val delay = beh.field("destructiondelay")
+                                    ?.let { parseLeadingLong(it) } ?: 0L
+                                objectSlowDeathWeapons.putIfAbsent(n, delay to entries)
+                            }
+                        }
+                        // Slice 29: a repair marker's one-burst heal.
+                        if (mc.equals("AutoHealBehavior", ignoreCase = true) &&
+                            beh.field("singleburst")?.trim()
+                                ?.equals("Yes", ignoreCase = true) == true
+                        ) {
+                            val amount = beh.field("healingamount")?.let { parseMilli(it) } ?: 0L
+                            val radius = beh.field("radius")?.let { parseMilli(it) } ?: 0L
+                            val kinds = beh.field("kindof")
+                                ?.let { splitOnWhitespace(it) }
+                                ?.map { it.uppercase() }?.toSet() ?: emptySet()
+                            if (amount > 0 && radius > 0) {
+                                objectAutoHealBurst.putIfAbsent(n, Triple(amount, radius, kinds))
+                            }
                         }
                         if (mc.equals("NeutronMissileUpdate", ignoreCase = true)) {
                             beh.field("specialspeedtime")?.let {
@@ -926,6 +1106,15 @@ class TemplateDb private constructor(
             val objects = LinkedHashMap<String, ObjectTemplate>()
             // Slice 20: CommandSetUpgrade swaps per object (module order).
             val swapsRaw = LinkedHashMap<String, MutableList<Pair<String, String>>>()
+            // Slice 29: raw General's-power modules per object
+            // (lowercase object name -> lowercase power name -> raw
+            // module / refusal), resolved in the post-pass below —
+            // resolution needs every template built (transports,
+            // payloads, markers are objects too).
+            val generalPowerRaw =
+                LinkedHashMap<String, LinkedHashMap<String, RawGeneralPowerModule>>()
+            val generalPowerRawRefusals =
+                LinkedHashMap<String, LinkedHashMap<String, String>>()
             var objectBlocks = 0
             for (doc in objectDocs) {
                 for (b in doc.blocks("Object")) {
@@ -1168,6 +1357,44 @@ class TemplateDb private constructor(
                         }
                     }
 
+                    // Slice 29: collect this object's General's-power
+                    // modules raw (the post-pass below resolves them).
+                    for (beh in b.children("Behavior")) {
+                        val mc = beh.moduleClass ?: continue
+                        if (mc.equals("OCLSpecialPower", ignoreCase = true)) {
+                            val power = beh.field("specialpowertemplate")?.trim()
+                                ?.takeIf { it.isNotEmpty() } ?: continue
+                            val upgrades = beh.fieldAll("upgradeocl").mapNotNull { v ->
+                                val tok = splitOnWhitespace(v)
+                                if (tok.size >= 2) tok[0] to tok[1] else null
+                            }
+                            generalPowerRaw.getOrPut(name.lowercase()) { LinkedHashMap() }
+                                .putIfAbsent(
+                                    power.lowercase(),
+                                    RawGeneralPowerModule(
+                                        powerName = power,
+                                        baseOclName = beh.field("ocl")?.trim()
+                                            ?.takeIf { it.isNotEmpty() },
+                                        upgradeOcls = upgrades,
+                                        createLocation = beh.field("createlocation")?.trim()
+                                            ?.uppercase()
+                                    )
+                                )
+                        } else if (mc.equals("SpectreGunshipDeploymentUpdate", ignoreCase = true)) {
+                            val power = beh.field("specialpowertemplate")?.trim()
+                                ?.takeIf { it.isNotEmpty() } ?: continue
+                            val ship = beh.field("gunshiptemplatename")?.trim()
+                                ?.takeIf { it.isNotEmpty() } ?: "the gunship"
+                            generalPowerRawRefusals.getOrPut(name.lowercase()) { LinkedHashMap() }
+                                .putIfAbsent(
+                                    power,
+                                    "delivered by SpectreGunshipDeploymentUpdate: an orbiting " +
+                                        "gunship ($ship) firing inside its attack area — the kernel " +
+                                        "has no orbit/attack-area aircraft behaviour"
+                                )
+                        }
+                    }
+
                     objects[name.lowercase()] = ObjectTemplate(
                         name = name,
                         side = b.field("side")?.trim(),
@@ -1206,6 +1433,379 @@ class TemplateDb private constructor(
                 }
             }
             notes += "object blocks parsed: $objectBlocks; distinct templates: ${objects.size}"
+
+            // ---- Slice 29: resolve the General's powers collected
+            // above (the census + rules live in
+            // slice29-ocl-census.md). Each module's base OCL and every
+            // UpgradeOCL variant resolve independently; a variant that
+            // cannot be expressed refuses the WHOLE power by name —
+            // a partially-modelled power would be a fake success. A
+            // module whose power the carrier already resolves as its
+            // structure superweapon is skipped (the slice-20 path owns
+            // it: the scud/nuke launchers and missiles carry such
+            // modules, and they are not General's powers). ----
+            fun gpWeapon(name: String): WeaponStats? = weapons[name.lowercase()]
+
+            fun gpMultiBomb(payloadName: String, count: Int) = OclResolution(
+                null,
+                "payload $payloadName x$count falls as a scattered stick along the delivery " +
+                    "run (DropVariance) — the kernel has no delivery-run scatter model"
+            )
+
+            fun gpResolveDeliverPayload(child: IniBlock): OclResolution {
+                val transport = child.field("transport")?.trim()?.takeIf { it.isNotEmpty() }
+                if (child.field("visiblepayloadtemplatename") != null ||
+                    child.field("strafingweaponslot") != null
+                ) {
+                    return OclResolution(
+                        null,
+                        "delivered by a strafing formation (FormationSize=" +
+                            "${child.field("formationsize")?.trim() ?: "1"}, " +
+                            "VisiblePayloadTemplateName=" +
+                            "${child.field("visiblepayloadtemplatename")?.trim() ?: "none"}) — " +
+                            "the delivery aircraft's own fire is part of the payload and the " +
+                            "kernel has no aircraft strafe/formation behaviour"
+                    )
+                }
+                val payloadField = child.field("payload")?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: return OclResolution(null, "the DeliverPayload names no Payload")
+                val tok = splitOnWhitespace(payloadField)
+                val payloadName = tok[0]
+                val count = tok.getOrNull(1)?.toIntOrNull() ?: 1
+                val payloadKey = payloadName.lowercase()
+                val mods = objectModuleClasses[payloadKey] ?: emptySet()
+                if ("leafletdropbehavior" in mods) {
+                    return OclResolution(
+                        null,
+                        "payload $payloadName's only effect is LeafletDropBehavior (disable " +
+                            "enemy units in an area for a duration) — the kernel has no " +
+                            "disabled status"
+                    )
+                }
+                if ("generateminefieldbehavior" in mods) {
+                    return OclResolution(
+                        null,
+                        "payload $payloadName carries GenerateMinefieldBehavior — the kernel " +
+                            "has no minefield model"
+                    )
+                }
+                // The detonation chains apply only to PROJECTILE
+                // payloads: a delivered live unit may also carry a
+                // death weapon (a BattleMaster's death explosion) —
+                // that is its own dying, not the delivery's payload
+                // effect, and must never reclassify a paradrop.
+                val payloadTemplate = objects[payloadKey]
+                if (payloadTemplate != null && "PROJECTILE" in payloadTemplate.kindOf) {
+                    // Detonation hop 1: the payload dies firing a
+                    // weapon (MOAB, AnthraxBomb, BlackMarketNuke).
+                    val deathWeapon = objectDeathWeapon[payloadKey]?.let { gpWeapon(it) }
+                    if (deathWeapon != null) {
+                        if (count != 1) return gpMultiBomb(payloadName, count)
+                        return OclResolution(
+                            GeneralPowerEffect(
+                                kind = GeneralPowerKind.AREA_DAMAGE,
+                                transportName = transport,
+                                impacts = listOf(deathWeapon to 0)
+                            ),
+                            null
+                        )
+                    }
+                    // Detonation hop 2: the payload dies creating an
+                    // object whose SlowDeath fires weapons (DaisyCutter).
+                    val dieOclName = objectCreateObjectDieOcl[payloadKey]
+                if (dieOclName != null) {
+                    val dieOcl = oclBlocks[dieOclName.lowercase()]
+                    val created = dieOcl?.children
+                        ?.filter { it.kind.equals("CreateObject", ignoreCase = true) }
+                        ?.flatMap {
+                            it.field("objectnames")
+                                ?.let { v -> splitOnWhitespace(v) } ?: emptyList()
+                        }
+                        ?: emptyList()
+                    val impacts = ArrayList<Pair<WeaponStats, Int>>()
+                    var chained = false
+                    for (createdName in created) {
+                        val sd = objectSlowDeathWeapons[createdName.lowercase()] ?: continue
+                        chained = true
+                        val delayTicks = msecToTicks(sd.first)
+                        for ((phase, wName) in sd.second) {
+                            val w = gpWeapon(wName) ?: continue
+                            impacts += w to
+                                if (phase == "MIDPOINT") delayTicks / 2 else delayTicks
+                        }
+                    }
+                    if (chained && impacts.isNotEmpty()) {
+                        if (count != 1) return gpMultiBomb(payloadName, count)
+                        return OclResolution(
+                            GeneralPowerEffect(
+                                kind = GeneralPowerKind.AREA_DAMAGE,
+                                transportName = transport,
+                                impacts = impacts
+                            ),
+                            null
+                        )
+                    }
+                    return OclResolution(
+                        null,
+                        "payload $payloadName's death chain (CreateObjectDie -> $dieOclName) " +
+                            "resolves no detonation weapon — its effect is not area damage " +
+                            "the kernel can express"
+                    )
+                    }
+                }
+                // Spawnable-unit payload (paradrop): a real template
+                // with a body — and never a projectile (a missile
+                // that resolves no detonation chain is a refusal,
+                // not a unit to place on the ground).
+                if (payloadTemplate != null && "PROJECTILE" !in payloadTemplate.kindOf &&
+                    payloadTemplate.maxHealthMilli != null
+                ) {
+                    return OclResolution(
+                        GeneralPowerEffect(
+                            kind = GeneralPowerKind.SPAWN_UNITS,
+                            transportName = transport,
+                            spawns = listOf(payloadTemplate.name to count)
+                        ),
+                        null
+                    )
+                }
+                val fireFlag = child.field("fireweapon")?.trim()
+                    .equals("Yes", ignoreCase = true)
+                return OclResolution(
+                    null,
+                    if (fireFlag) {
+                        "the transport fires its own weapon during delivery " +
+                            "(FireWeapon = Yes) and payload $payloadName resolves no " +
+                            "detonation weapon — the kernel has no aircraft " +
+                            "delivery-fire behaviour"
+                    } else {
+                        "payload $payloadName resolves no detonation weapon and is not a " +
+                            "spawnable unit"
+                    }
+                )
+            }
+
+            fun gpResolveCreateObject(child: IniBlock): OclResolution {
+                val names = child.field("objectnames")
+                    ?.let { splitOnWhitespace(it) } ?: emptyList()
+                if (names.isEmpty()) {
+                    return OclResolution(null, "the CreateObject names no ObjectNames")
+                }
+                val count = child.field("count")?.let { parseLeadingLong(it).toInt() } ?: 1
+                var heal: GeneralPowerEffect? = null
+                val spawns = ArrayList<Pair<String, Int>>()
+                for (objName in names) {
+                    val key = objName.lowercase()
+                    val burst = objectAutoHealBurst[key]
+                    if (burst != null) {
+                        heal = GeneralPowerEffect(
+                            kind = GeneralPowerKind.AREA_HEAL,
+                            healAmountMilli = burst.first,
+                            healRadiusMilli = burst.second,
+                            healKindOf = burst.third
+                        )
+                        continue
+                    }
+                    val t = objects[key]
+                        ?: return OclResolution(null, "creates unknown object $objName")
+                    val mods = objectModuleClasses[key] ?: emptySet()
+                    when {
+                        "tunnelcontain" in mods -> return OclResolution(
+                            null,
+                            "creates $objName, a tunnel-network structure (TunnelContain) — " +
+                                "tunnel-network transit is not modeled in the kernel"
+                        )
+                        "weaponbonusupdate" in mods -> return OclResolution(
+                            null,
+                            "creates $objName, a weapon-bonus marker (WeaponBonusUpdate) — " +
+                                "the kernel has no buff model"
+                        )
+                        "grantstealthbehavior" in mods -> return OclResolution(
+                            null,
+                            "creates $objName, a stealth-granting marker " +
+                                "(GrantStealthBehavior) — the kernel has no stealth model"
+                        )
+                        ("dynamicshroudclearingrangeupdate" in mods ||
+                            "stealthdetectorupdate" in mods) &&
+                            t.weapon == null && t.speedMilliPerSec <= 0L ->
+                            return OclResolution(
+                                null,
+                                "creates $objName, a sensor whose only effects are shroud " +
+                                    "clearing and stealth detection — the kernel has no " +
+                                    "shroud or stealth model"
+                            )
+                        "STRUCTURE" in t.kindOf -> return OclResolution(
+                            null,
+                            "creates $objName, a structure — General's powers do not place " +
+                                "structures in the kernel"
+                        )
+                        t.weapon == null && t.speedMilliPerSec <= 0L ->
+                            return OclResolution(
+                                null,
+                                "creates $objName, an unarmed immobile object with no " +
+                                    "kernel function"
+                            )
+                        else -> spawns += t.name to count
+                    }
+                }
+                if (heal != null) {
+                    if (spawns.isNotEmpty()) {
+                        return OclResolution(
+                            null,
+                            "mixes a repair marker with unit creation — not modeled"
+                        )
+                    }
+                    return OclResolution(heal, null)
+                }
+                if (spawns.isEmpty()) {
+                    return OclResolution(null, "creates nothing the kernel can express")
+                }
+                return OclResolution(
+                    GeneralPowerEffect(kind = GeneralPowerKind.SPAWN_UNITS, spawns = spawns),
+                    null
+                )
+            }
+
+            fun gpMergeEffects(a: GeneralPowerEffect, b: GeneralPowerEffect):
+                GeneralPowerEffect? {
+                if (a.kind != b.kind) return null
+                if (a.transportName != null && b.transportName != null &&
+                    !a.transportName.equals(b.transportName, ignoreCase = true)
+                ) {
+                    return null
+                }
+                val transport = a.transportName ?: b.transportName
+                return when (a.kind) {
+                    GeneralPowerKind.AREA_DAMAGE -> a.copy(
+                        transportName = transport, impacts = a.impacts + b.impacts
+                    )
+                    GeneralPowerKind.SPAWN_UNITS -> a.copy(
+                        transportName = transport, spawns = a.spawns + b.spawns
+                    )
+                    GeneralPowerKind.AREA_HEAL -> null
+                }
+            }
+
+            fun gpResolveOcl(oclName: String): OclResolution {
+                val ocl = oclBlocks[oclName.lowercase()]
+                    ?: return OclResolution(
+                        null,
+                        "its ObjectCreationList $oclName is not in the loaded data"
+                    )
+                if (ocl.children.any { it.kind.equals("Attack", ignoreCase = true) } ||
+                    ocl.children.any { it.kind.equals("FireWeapon", ignoreCase = true) }
+                ) {
+                    return OclResolution(
+                        null,
+                        "its ObjectCreationList $oclName uses the Attack/FireWeapon pattern — " +
+                            "that is the structure-superweapon pattern (slice 20), not a " +
+                            "General's power delivered from a command center"
+                    )
+                }
+                var merged: GeneralPowerEffect? = null
+                for (child in ocl.children) {
+                    val r = when {
+                        child.kind.equals("DeliverPayload", ignoreCase = true) ->
+                            gpResolveDeliverPayload(child)
+                        child.kind.equals("CreateObject", ignoreCase = true) ->
+                            gpResolveCreateObject(child)
+                        else -> continue
+                    }
+                    if (r.effect == null) return r
+                    val e = r.effect
+                    merged = if (merged == null) {
+                        e
+                    } else {
+                        gpMergeEffects(merged, e)
+                            ?: return OclResolution(
+                                null,
+                                "its ObjectCreationList $oclName mixes payload kinds the " +
+                                    "kernel cannot combine"
+                            )
+                    }
+                }
+                return if (merged != null) {
+                    OclResolution(merged, null)
+                } else {
+                    OclResolution(
+                        null,
+                        "its ObjectCreationList $oclName contains no DeliverPayload/" +
+                            "CreateObject the kernel can express"
+                    )
+                }
+            }
+
+            var gpResolvedCount = 0
+            var gpRefusedCount = 0
+            for ((objKey, modules) in generalPowerRaw) {
+                val template = objects[objKey] ?: continue
+                val specs = ArrayList<GeneralPowerSpec>()
+                val refusals = LinkedHashMap<String, String>()
+                generalPowerRawRefusals[objKey]?.let { refusals.putAll(it) }
+                for ((_, raw) in modules) {
+                    if (template.superweapon?.powerName
+                            ?.equals(raw.powerName, ignoreCase = true) == true
+                    ) {
+                        continue
+                    }
+                    val stats = specialPowerStats[raw.powerName.lowercase()]
+                    if (stats == null) {
+                        refusals.putIfAbsent(
+                            raw.powerName,
+                            "its SpecialPower template ${raw.powerName} is not in the " +
+                                "loaded data"
+                        )
+                        continue
+                    }
+                    if (raw.baseOclName == null) {
+                        refusals.putIfAbsent(
+                            raw.powerName,
+                            "its OCLSpecialPower module names no OCL"
+                        )
+                        continue
+                    }
+                    val variants = ArrayList<GeneralPowerVariant>()
+                    var refusal: String? = null
+                    val base = gpResolveOcl(raw.baseOclName)
+                    if (base.effect == null) {
+                        refusal = base.refusal
+                    } else {
+                        variants += GeneralPowerVariant(null, base.effect)
+                        for ((science, oclName) in raw.upgradeOcls) {
+                            val r = gpResolveOcl(oclName)
+                            if (r.effect == null) {
+                                refusal = r.refusal
+                                break
+                            }
+                            variants += GeneralPowerVariant(science, r.effect)
+                        }
+                    }
+                    if (refusal != null) {
+                        refusals.putIfAbsent(raw.powerName, refusal)
+                        continue
+                    }
+                    specs += GeneralPowerSpec(
+                        powerName = stats.name,
+                        requiredScience = stats.requiredScience,
+                        reloadTicks = msecToTicks(stats.reloadMs),
+                        createAtEdgeNearSource =
+                            raw.createLocation == "CREATE_AT_EDGE_NEAR_SOURCE",
+                        variants = variants
+                    )
+                }
+                if (specs.isNotEmpty() || refusals.isNotEmpty()) {
+                    objects[objKey] = template.copy(
+                        generalPowers = specs,
+                        generalPowerRefusals = refusals
+                    )
+                    gpResolvedCount += specs.size
+                    gpRefusedCount += refusals.size
+                }
+            }
+            if (gpResolvedCount + gpRefusedCount > 0) {
+                notes += "general powers resolved: $gpResolvedCount; " +
+                    "refused by name: $gpRefusedCount"
+            }
 
             // ---- GameData.ini: economy + slice-17 build/power constants
             // (searched across blocks, like the cash fields). Speed
@@ -1408,7 +2008,7 @@ class TemplateDb private constructor(
                 objects, weapons, armors, locomotors, cash, perBox, notes,
                 graphs.first, graphs.second, research,
                 minLowSpeed, maxLowSpeed, lowPenalty, buildSpeed, edgeDist, heightVar, supplyBorder,
-                sciences, sellPct
+                sciences, sellPct, specialPowerStats
             )
         }
 

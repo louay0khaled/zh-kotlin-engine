@@ -75,6 +75,7 @@ fun testTemplateStore() {
         Check.eq("$label research swapsByObject", a.research.swapsByObject, b.research.swapsByObject)
         Check.eq("$label research baseSetByObject", a.research.baseSetByObject, b.research.baseSetByObject)
         Check.eq("$label sciences identical", a.sciences, b.sciences)
+        Check.eq("$label specialPowers identical", a.specialPowers, b.specialPowers)
         Check.eq("$label sellPercentage", a.sellPercentageTenThousandths, b.sellPercentageTenThousandths)
         Check.eq("$label patch counts", fresh.patchTotalIniEntries to fresh.patchConsumedIniEntries,
             restored.patchTotalIniEntries to restored.patchConsumedIniEntries)
